@@ -4,7 +4,7 @@ import { archiverOf } from "./ptero";
 import { createHash, randomUUID } from "node:crypto";
 import { cfFingerprint } from "./fingerprint";
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
-import { ITEM_TYPES, PLATFORMS, MC_VERSION, LOADERS, type Platform, isItemType, isPlatform, kindsOf, mcClean, mcCovers, mcRange, supportOf, type Support } from "~/lib/platforms";
+import { ITEM_TYPES, PLATFORMS, MC_VERSION, LOADERS, SHADER_LOADERS, type Platform, isItemType, isPlatform, kindsOf, mcClean, mcCovers, mcRange, supportOf, type Support } from "~/lib/platforms";
 import { installedMod, libraryItem, server, serverHold, serverProfile, user as userTable } from "./db/schema";
 import { HttpError, isHttpError, requireTeam } from "./guard";
 import { byName } from "~/lib/server-list";
@@ -1054,7 +1054,8 @@ export function libraryService(deps: Deps) {
 
     /** 配布元で、種類(プラグイン・Mod・データパック・リソースパック・シェーダー・Modパック)だけで探す(ライブラリに足すとき)。SpigotMC はプラグインだけ */
     // opts: 動くサーバーの種類(platform。種類が合うときだけ)・Minecraft のバージョン(mc)で絞る(v02 のライブラリから探すときの絞り込み)。SpigotMC は絞れない
-    async searchCatalog(headers: Headers, query: string, type: string, source = "modrinth", opts: { platform?: string; mc?: string } = {}) {
+    // opts.loader: シェーダーの動く仕組み(SHADER_LOADERS。Modrinth だけ。0.04.48 から)
+    async searchCatalog(headers: Headers, query: string, type: string, source = "modrinth", opts: { platform?: string; mc?: string; loader?: string } = {}) {
       const { teamId } = await requireTeam(auth, headers);
       if (!isItemType(type)) throw new HttpError(400, "種類を選んでください");
       const mc = opts.mc?.trim() || null;
@@ -1068,7 +1069,8 @@ export function libraryService(deps: Deps) {
         const m = src === "hangar" && hangarPlatform(platform) !== "PAPER" ? null : mc;
         return fromSource(() => (cf ? cf.search(query, platform, m) : src === "hangar" ? hangar.search(query, platform, m) : modrinth.search(query, platform, m)));
       }
-      return fromSource(() => (cf ? cf.searchType(query, type, mc) : src === "spigot" ? spiget.searchAll(query) : src === "hangar" ? hangar.searchAll(query) : modrinth.searchType(query, type, mc)));
+      const loader = type === "shader" && opts.loader && opts.loader in SHADER_LOADERS ? opts.loader : undefined;
+      return fromSource(() => (cf ? cf.searchType(query, type, mc) : src === "spigot" ? spiget.searchAll(query) : src === "hangar" ? hangar.searchAll(query) : modrinth.searchType(query, type, mc, loader)));
     },
 
     /** CurseForge の API キーの設定(自分用の版・管理者以上。キーは最後の 4 文字だけ) */
@@ -1137,12 +1139,12 @@ export function libraryService(deps: Deps) {
 
     /**
      * 配布元を付け替える(管理者以上): 別のプロジェクト(URL)に結び付け直す。サーバーに入っているものの記録・更新を止めたものも付け替え、
-     * 次の更新で新しいプロジェクトの版に入れ替わる。アップロードしたものは付け替えられない
+     * 次の更新で新しいプロジェクトの版に入れ替わる。アップロードしたものにも、後から配布元を付けられる(0.04.41 から。
+     * アップロードした版のファイルはそのまま残し、サーバーに入っているアップロードの版は、次の更新で配布元の版に入れ替わる)
      */
     async relinkItem(headers: Headers, itemId: string, url: string) {
       const { teamId, user } = await requireTeam(auth, headers, { member: ["update"] });
       const i = await itemOf(teamId, itemId);
-      if (i.source === "upload") throw new HttpError(400, "アップロードしたものは、配布元を付け替えられません");
       const r = await resolveUrl(teamId, url);
       if (r.source === i.source && r.projectId === i.projectId) throw new HttpError(400, "いまと同じプロジェクトです");
       const [dup] = await db.select({ title: libraryItem.title }).from(libraryItem)
@@ -1161,7 +1163,7 @@ export function libraryService(deps: Deps) {
       }
       forgetLatest(teamId, i.source, i.projectId);
       forgetLatest(teamId, r.source, r.projectId);
-      await record({ teamId, userId: user.id, kind: "admin", action: "配布元を付け替える", target: i.title, detail: `${SOURCE_LABEL[r.source]}: ${p.title || r.projectId}` });
+      await record({ teamId, userId: user.id, kind: "admin", action: i.source === "upload" ? "配布元を付ける" : "配布元を付け替える", target: i.title, detail: `${SOURCE_LABEL[r.source]}: ${p.title || r.projectId}` });
       return { title: p.title || r.projectId };
     },
 
@@ -1662,6 +1664,30 @@ export function libraryService(deps: Deps) {
       if (c.configBackup) await restoreConfig(target, p, c.configBackup);
       await db.update(serverChange).set({ undone: true }).where(eq(serverChange.id, c.id));
       await record({ teamId, userId: user.id, kind: "changes", action: "変更を元に戻す", target: row.name, detail: `${c.action}: ${c.title}` });
+    },
+
+    /**
+     * まとめて巻き戻す(0.04.44 から。編集者以上): changeId の変更と、それより新しい変更(元に戻していないもの・展開は除く)を、新しい順に 1 件ずつ元に戻す。
+     * 戻せないものがあれば、そこで止めて(それより古いものは戻さない)、戻した数と止まったものを返す。設定ファイル・本体・ワールドは対象にしない
+     */
+    async undoSince(headers: Headers, id: string, changeId: string) {
+      const who = await requireTeam(auth, headers, { library: ["edit"] });
+      const { row } = await serverOf(deps, who, id);
+      const [c] = await db.select().from(serverChange).where(and(eq(serverChange.id, changeId), eq(serverChange.serverId, row.id)));
+      if (!c) throw new HttpError(404, "履歴が見つかりません");
+      const list = (await db.select().from(serverChange)
+        .where(and(eq(serverChange.serverId, row.id), eq(serverChange.undone, false), sql`${serverChange.at} >= ${c.at}`)).orderBy(desc(serverChange.at)))
+        .filter((x) => !x.action.startsWith("展開"));
+      let undone = 0;
+      for (const x of list) {
+        try {
+          await this.undo(headers, id, x.id);
+          undone++;
+        } catch (e) {
+          return { undone, total: list.length, stopped: { title: x.title, message: e instanceof Error ? e.message : "元に戻せませんでした" } };
+        }
+      }
+      return { undone, total: list.length, stopped: null };
     },
 
     /** 外す(サーバーのフォルダーからファイルを消す) */
