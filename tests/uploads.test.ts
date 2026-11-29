@@ -124,6 +124,40 @@ describe("アップロード", () => {
     expect(await code(lib.install(owner, id, mod.projectId, "upload"))).toBe(404);
   });
 
+  it("版のメモ・版番号・対応する Minecraft を直せる(編集者以上。読めないバージョンは断る)", async () => {
+    const item = (await lib.catalog(owner)).items.find((i) => i.title === "MyPlugin")!;
+    const [newest] = await up.files(owner, item.id);
+    expect(await code(up.editFile(viewer, newest.id, { note: "x" }))).toBe(403);
+    expect(await code(up.editFile(owner, newest.id, { mcVersions: "1.21.4, abc" }))).toBe(400);
+    await up.editFile(owner, newest.id, { note: "  試し  ", version: "2.0-test", mcVersions: "1.21.4, 1.21.1" });
+    expect((await up.files(owner, item.id))[0]).toMatchObject({ note: "試し", version: "2.0-test", mcVersions: ["1.21.1", "1.21.4"] });
+    await up.editFile(owner, newest.id, { mcVersions: "" });
+    expect((await up.files(owner, item.id))[0].mcVersions).toEqual([]);
+  });
+
+  it("種類を決めて載せられる(jar はプラグイン・Mod だけ)", async () => {
+    const jar = makeZip({ "plugin.yml": "name: Forced\nversion: 1.0\nmain: a.B\n" }, false);
+    expect(await code(up.ingest(owner, "Forced-1.0.jar", jar, { type: "datapack" }))).toBe(400);
+    const r = await up.ingest(owner, "Forced-1.0.jar", jar, { type: "mod" });
+    expect(r).toMatchObject({ title: "Forced", projectType: "mod" });
+  });
+
+  it("アップロードした版を、同じ名前の別の種類のアイテムへ分けられる。空になったアイテムは消える", async () => {
+    const jar = makeZip({ "plugin.yml": "name: Mixed\nversion: 1.0\nmain: a.B\n" }, false);
+    const r = await up.ingest(owner, "Mixed-1.0.jar", jar);
+    const from = (await lib.catalog(owner)).items.find((i) => i.title === "Mixed")!;
+    const [f] = await up.files(owner, from.id);
+    expect(await code(up.moveFile(viewer, f.id, "mod"))).toBe(403);
+    expect(await code(up.moveFile(owner, f.id, "plugin"))).toBe(400);
+    expect(await code(up.moveFile(owner, f.id, "nope"))).toBe(400);
+    const moved = await up.moveFile(owner, f.id, "mod");
+    expect(moved.removed).toBe(true);
+    const items = (await lib.catalog(owner)).items.filter((i) => i.title === "Mixed");
+    expect(items.map((i) => [i.projectType, i.id === moved.itemId])).toEqual([["mod", true]]);
+    expect((await up.files(owner, moved.itemId)).map((x) => x.id)).toEqual([f.id]);
+    expect(r).toBeTruthy();
+  });
+
   it("ダウンロードでき、版を消すと保存先からも消える", async () => {
     const item = (await lib.catalog(owner)).items.find((i) => i.title === "MyPlugin")!;
     const [newest, older] = await up.files(owner, item.id);
@@ -161,6 +195,18 @@ describe("保存先", () => {
     const f40 = (await up.files(owner, item.id))[0];
     expect((await bytesOf(up.download(owner, f40.id))).toString("latin1")).toContain("class 4.0");
     expect(JSON.stringify(await up.targets(owner))).not.toContain("\"pw\""); // パスワードの値そのもの(一時フォルダの名前にたまたま pw が入ることがある)
+
+    // 設定を直す: パスワードは返さない。空なら前のまま、違うパスワードは確かめて断る。名前・URL は変わる
+    const davId = (await up.targets(owner)).targets.find((t) => t.name === "DAV")!.id;
+    const cfg = await up.targetConfig(owner, davId);
+    expect(cfg).toMatchObject({ name: "DAV", kind: "webdav", url: "https://dav.example.test/files", user: "me", hasPassword: true });
+    expect(JSON.stringify(cfg)).not.toContain("\"pw\"");
+    expect(await code(up.targetConfig(viewer, davId))).toBe(403);
+    expect(await code(up.editTarget(viewer, davId, { name: "x" }))).toBe(403);
+    expect(await code(up.editTarget(owner, davId, { name: "x", url: "https://dav.example.test/files", user: "me", password: "bad" }))).toBe(502);
+    await up.editTarget(owner, davId, { name: "家の DAV", url: "https://dav.example.test/files", user: "me", password: "" });
+    expect((await up.targets(owner)).targets.find((t) => t.id === davId)).toMatchObject({ name: "家の DAV", kind: "webdav" });
+    expect((await bytesOf(up.download(owner, f40.id))).toString("latin1")).toContain("class 4.0"); // 前のパスワードのまま読める
   });
 
   it("パネル・ワールドのバックアップの置き場所に使っている保存先は消せない(消すとバックアップが見えなくなる)", async () => {
@@ -251,6 +297,13 @@ describe("保存先のあいだでファイルを移す", () => {
     const item = (await lib.catalog(owner)).items.find((i) => i.title === "MyPlugin")!;
     const oldest = (await up.files(owner, item.id)).at(-1)!;
     expect((await bytesOf(up.download(owner, oldest.id))).toString("latin1")).toContain("class 1.0");
+    // 選んだ版だけを、パネルの中へ戻す(ほかの版は移す先に残る)
+    expect(await code(up.moveFiles(owner, dest.id, null, ["nope"]))).toBe(400);
+    const back = await up.moveFiles(owner, dest.id, null, [oldest.id]);
+    expect(back.moved).toBe(1);
+    expect(readdirSync(join(dataDir, "v03", "library", "plugin", "MyPlugin")).length).toBe(1);
+    expect(readdirSync(join(folder, "plugin", "MyPlugin")).length).toBe(before - 1);
+    await up.moveFiles(owner, null, dest.id, [oldest.id]); // あとのテストのために戻す
   });
 
   it("同じファイルを指す記録はまとめて移し、移す先の同じ場所に別のファイルがあれば上書きしない。移すのは処理として記録する", async () => {

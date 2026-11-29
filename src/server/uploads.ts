@@ -7,7 +7,7 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebStream } from "node:stream/web";
 import { and, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
-import { PLATFORMS, type Platform, isPlatform } from "~/lib/platforms";
+import { ITEM_TYPES, MC_VERSION, PLATFORMS, type Platform, isItemType, isPlatform, mcClean } from "~/lib/platforms";
 import { addonSetItem, backupSchedule, libraryFile, libraryItem, storageTarget, installedMod, server, serverProfile, teamOption, worldBackup } from "./db/schema";
 import { CF_HOSTS } from "./curseforge";
 import { eventService } from "./events";
@@ -343,6 +343,33 @@ export function uploadService(deps: Deps) {
       return { id };
     },
 
+    /** 保存先の設定(直すときの初めの値。パスワードは返さず、あるかだけ) */
+    async targetConfig(headers: Headers, id: string) {
+      const { teamId } = await requireTeam(auth, headers, { storage: ["manage"] });
+      needLocal();
+      const [t] = await db.select().from(storageTarget).where(and(eq(storageTarget.id, id), eq(storageTarget.teamId, teamId)));
+      if (!t) throw new HttpError(404, "保存先が見つかりません");
+      const { password, ...rest } = configOf(t) as StorageConfig & { password?: string };
+      return { name: t.name, ...rest, hasPassword: !!password };
+    },
+
+    /**
+     * 保存先の設定を直す(名前・場所・ユーザー名・パスワードなど。種類は変えない)。パスワードが空なら前のまま。
+     * つながる・書き込めることを確かめてから保存する。登録しているファイルの記録は変えない(場所を変えたら、ファイルも移しておく)
+     */
+    async editTarget(headers: Headers, id: string, input: { name: string; path?: string; url?: string; user?: string; password?: string; host?: string; share?: string; domain?: string }) {
+      const { teamId, user } = await requireTeam(auth, headers, { storage: ["manage"] });
+      needLocal();
+      const [t] = await db.select().from(storageTarget).where(and(eq(storageTarget.id, id), eq(storageTarget.teamId, teamId)));
+      if (!t) throw new HttpError(404, "保存先が見つかりません");
+      const old = configOf(t) as StorageConfig & { password?: string };
+      const { config, summary } = cleanConfig({ ...input, kind: t.kind, password: input.password || old.password });
+      await fromStorage(async () => storeFor(config, deps.fetch).test());
+      const name = String(input.name ?? "").trim().slice(0, 60) || t.name;
+      await db.update(storageTarget).set({ name, configSealed: seal(secret, JSON.stringify(config), sealContext(teamId, id)), summary }).where(eq(storageTarget.id, id));
+      await record({ teamId, userId: user.id, kind: "admin", action: "保存先の設定を直す", target: name, detail: summary });
+    },
+
     /** これからのアップロードの保存先にする(id が null なら、パネルの中の既定のフォルダ)。いまあるファイルは動かさない */
     async activate(headers: Headers, id: string | null) {
       const { teamId, user } = await requireTeam(auth, headers, { storage: ["manage"] });
@@ -363,7 +390,8 @@ export function uploadService(deps: Deps) {
      * 保存先のファイルを、別の保存先へ移す(null はパネルの中の既定のフォルダ)。1 つずつ、移した先で中身を確かめてから元を消す。
      * 失敗したものは元の保存先に残し、理由を返す
      */
-    async moveFiles(headers: Headers, from: string | null, to: string | null) {
+    // fileIds を渡すと、その版だけを移す(同じファイルを指すほかの記録も一緒に。v02 の「選んで移す」)
+    async moveFiles(headers: Headers, from: string | null, to: string | null, fileIds?: string[]) {
       const { teamId, user } = await requireTeam(auth, headers, { storage: ["manage"] });
       needLocal();
       if (from === to) throw new HttpError(400, "移す先を、移す元と別の保存先にしてください");
@@ -375,7 +403,10 @@ export function uploadService(deps: Deps) {
         names.set(id, t.name);
       }
       const where = (id: string | null) => and(eq(libraryItem.teamId, teamId), id ? eq(libraryFile.targetId, id) : isNull(libraryFile.targetId));
-      const rows = (await db.select({ f: libraryFile }).from(libraryFile).innerJoin(libraryItem, eq(libraryFile.itemId, libraryItem.id)).where(where(from))).map((r) => r.f);
+      const all = (await db.select({ f: libraryFile }).from(libraryFile).innerJoin(libraryItem, eq(libraryFile.itemId, libraryItem.id)).where(where(from))).map((r) => r.f);
+      const pick = fileIds ? new Set(all.filter((f) => fileIds.includes(f.id)).map((f) => f.storageKey)) : null;
+      const rows = pick ? all.filter((f) => pick.has(f.storageKey)) : all;
+      if (pick && !rows.length) throw new HttpError(400, "移す版を選んでください");
       // 移す先で、もう同じ場所を使っている版(中身のハッシュ)。違う中身なら上書きしない
       const onDst = new Map((await db.select({ key: libraryFile.storageKey, sha: libraryFile.sha256 }).from(libraryFile)
         .innerJoin(libraryItem, eq(libraryFile.itemId, libraryItem.id)).where(where(to))).map((r) => [r.key, r.sha]));
@@ -444,7 +475,7 @@ export function uploadService(deps: Deps) {
      * アップロードの本文を、パネルの一時フォルダに少しずつ書いてから取り込む(上限を超えたらそこでやめる)。
      * 書く前に権限を確かめる(ログインしていない人に、ディスクへ書かせない)
      */
-    async receive(headers: Headers, filename: string, body: WebStream<Uint8Array> | null) {
+    async receive(headers: Headers, filename: string, body: WebStream<Uint8Array> | null, type?: string) {
       await requireTeam(auth, headers, { library: ["edit"] });
       needLocal();
       if (!body) throw new HttpError(400, "ファイルが空です");
@@ -460,7 +491,7 @@ export function uploadService(deps: Deps) {
       });
       try {
         await pipeline(Readable.fromWeb(body), limit, createWriteStream(tmp));
-        return await this.ingest(headers, filename, tmp);
+        return await this.ingest(headers, filename, tmp, type ? { type } : {});
       } catch (e) {
         if (isHttpError(e)) throw e;
         throw new HttpError(400, "ファイルを受け取れませんでした(途中で切れました)");
@@ -474,7 +505,8 @@ export function uploadService(deps: Deps) {
      * 同じ中身のファイルは 2 度入れない。targetId を渡すと、その保存先に置く(保存先から取り込むとき)。
      * fromServer(サーバーの名前)を渡すと、そのサーバーから取り込んだもの(出どころ = server。操作の記録も「サーバーから取り込み」とサーバーの名前)
      */
-    async ingest(headers: Headers, filename: string, data: Uint8Array | string, opts: { targetId?: string | null; fromServer?: string } = {}) {
+    // opts.type: 種類を決めて載せる(読み取った種類の代わりに。jar はプラグインか Mod、zip・mrpack はそれ以外。v02 のアップロードの種類)
+    async ingest(headers: Headers, filename: string, data: Uint8Array | string, opts: { targetId?: string | null; fromServer?: string; type?: string } = {}) {
       const { teamId, user } = await requireTeam(auth, headers, { library: ["edit"] });
       needLocal();
       const size = typeof data === "string" ? statSync(data).size : data.byteLength;
@@ -492,6 +524,12 @@ export function uploadService(deps: Deps) {
           src.close();
         }
       } else info = analyze(data);
+      if (opts.type) {
+        if (!isItemType(opts.type) || jar !== (opts.type === "plugin" || opts.type === "mod")) {
+          throw new HttpError(400, jar ? "jar の種類は、プラグインか Mod にしてください" : "zip・mrpack の種類は、データパック・リソースパック・シェーダー・Modパックのどれかにしてください");
+        }
+        info = { ...info, projectType: opts.type, name: info.name || filename.replace(/[.][^.]+$/, "") } as typeof info;
+      }
       if (!info.projectType) {
         throw new HttpError(400, jar ? `${filename} はプラグイン・Mod として読めませんでした(plugin.yml・fabric.mod.json などがありません)`
           : `${filename} はデータパック・リソースパック・シェーダー・Modパックとして読めませんでした(pack.mcmeta・shaders/・modrinth.index.json などがありません)`);
@@ -562,7 +600,61 @@ export function uploadService(deps: Deps) {
       if (!item) throw new HttpError(404, "アドオンが見つかりません");
       const rows = await db.select().from(libraryFile).where(eq(libraryFile.itemId, itemId)).orderBy(desc(libraryFile.createdAt));
       return rows.map((f) => ({ id: f.id, filename: f.filename, version: f.version, size: f.size, loaders: JSON.parse(f.loaders) as string[], createdAt: f.createdAt.toISOString(),
-        saved: !!f.upstreamVersionId, origin: f.origin })); // saved = 配布元の版を保存したもの。origin = 出どころ(src/lib/origin.ts。空 = 古い行)
+        saved: !!f.upstreamVersionId, origin: f.origin, note: f.note, mcVersions: mcClean(JSON.parse(f.mcVersions)) })); // saved = 配布元の版を保存したもの。origin = 出どころ(src/lib/origin.ts。空 = 古い行)
+    },
+
+    /**
+     * 版のメモ・版番号・対応する Minecraft を直す(v02 の版の編集)。配布元の版を保存したものは、メモだけ(版番号・対応は配布元のもの)。
+     * mcVersions は「1.21.1, 1.21.4」のような並び(空で「分からない」)
+     */
+    async editFile(headers: Headers, fileId: string, input: { note?: string; version?: string; mcVersions?: string }) {
+      const { teamId, user } = await requireTeam(auth, headers, { library: ["edit"] });
+      const [r] = await db.select({ f: libraryFile, title: libraryItem.title }).from(libraryFile).innerJoin(libraryItem, eq(libraryFile.itemId, libraryItem.id))
+        .where(and(eq(libraryFile.id, fileId), eq(libraryItem.teamId, teamId)));
+      if (!r) throw new HttpError(404, "版が見つかりません");
+      const set: Partial<typeof libraryFile.$inferInsert> = {};
+      if (input.note !== undefined) set.note = input.note.trim().slice(0, 500);
+      if (!r.f.upstreamVersionId) {
+        if (input.version !== undefined) set.version = input.version.trim().slice(0, 60);
+        if (input.mcVersions !== undefined) {
+          const list = input.mcVersions.split(/[\s,、]+/).filter(Boolean);
+          const bad = list.find((v) => !MC_VERSION.test(v));
+          if (bad) throw new HttpError(400, `Minecraft のバージョンは 1.21.4 のように、カンマで区切って入力してください(${bad.slice(0, 20)})`);
+          set.mcVersions = JSON.stringify(mcClean(list));
+        }
+      } else if (input.version !== undefined || input.mcVersions !== undefined) {
+        throw new HttpError(400, "配布元の版を保存したものは、メモだけ直せます");
+      }
+      if (!Object.keys(set).length) return;
+      await db.update(libraryFile).set(set).where(eq(libraryFile.id, fileId));
+      await record({ teamId, userId: user.id, kind: "changes", action: "版の情報を直す", target: r.title, detail: r.f.filename });
+    },
+
+    /**
+     * アップロードした版を 1 つ、同じ名前の別の種類のアイテムへ分ける(Mod のファイルがプラグインに混ざったときなど。v02 の版の移動)。
+     * 行き先が無ければ作る。元のアイテムが空になったら消す(セット・前提の紐付けも一緒に消える)。サーバーに入れた記録も行き先へ付け替える。
+     * 保存先のファイルは動かさない(置き場所の名前は前のまま)
+     */
+    async moveFile(headers: Headers, fileId: string, toType: string) {
+      const { teamId, user } = await requireTeam(auth, headers, { library: ["edit"] });
+      if (!isItemType(toType)) throw new HttpError(400, "種類を選んでください");
+      const [r] = await db.select({ f: libraryFile, item: libraryItem }).from(libraryFile).innerJoin(libraryItem, eq(libraryFile.itemId, libraryItem.id))
+        .where(and(eq(libraryFile.id, fileId), eq(libraryItem.teamId, teamId)));
+      if (!r) throw new HttpError(404, "版が見つかりません");
+      if (r.item.source !== "upload" || r.f.upstreamVersionId) throw new HttpError(400, "分けられるのは、アップロードした版だけです");
+      if (r.item.projectType === toType) throw new HttpError(400, "いまと同じ種類です");
+      const dest = await db.transaction(async (tx) => {
+        const same = await tx.select().from(libraryItem).where(and(eq(libraryItem.teamId, teamId), eq(libraryItem.source, "upload"), eq(libraryItem.projectType, toType)));
+        let to = same.find((i) => i.title.toLowerCase() === r.item.title.toLowerCase());
+        if (!to) [to] = await tx.insert(libraryItem).values({ id: randomUUID(), teamId, source: "upload", projectId: randomUUID().replace(/-/g, "").slice(0, 16), title: r.item.title, projectType: toType, addedBy: user.id }).returning();
+        await tx.update(libraryFile).set({ itemId: to.id }).where(eq(libraryFile.id, fileId));
+        await tx.update(installedMod).set({ projectId: to.projectId }).where(and(eq(installedMod.source, "upload"), eq(installedMod.projectId, r.item.projectId), eq(installedMod.versionId, fileId)));
+        const [left] = await tx.select({ id: libraryFile.id }).from(libraryFile).where(eq(libraryFile.itemId, r.item.id)).limit(1);
+        if (!left) await tx.delete(libraryItem).where(eq(libraryItem.id, r.item.id));
+        return { itemId: to.id, removed: !left };
+      });
+      await record({ teamId, userId: user.id, kind: "changes", action: "版を別の種類に分ける", target: r.item.title, detail: `${r.f.filename} → ${ITEM_TYPES[toType]}` });
+      return dest;
     },
 
     /** 版を消す(保存先のファイルも消す。サーバーに入っているものはそのまま) */

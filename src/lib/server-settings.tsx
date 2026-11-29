@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { setProfile } from "./library-api";
-import { localSettings, listServers, removeServer, serverAssignments, setLocalSettings, setServerAssignment } from "./servers-api";
-import { copyServer, setAutoUpdate } from "./sets-api";
+import { localSettings, listServers, removeServer, renameServer, serverAssignments, moveLocalServer, setLocalSettings, setPingAddress, setServerAssignment, setStageTargets, testRcon } from "./servers-api";
+import { copyServer, setAutoUpdate, setBackupConfig } from "./sets-api";
 import { detectSoftware, installSoftware, rollbackSoftware, setSoftware, softwareBuilds, softwareInfo, updateSoftware } from "./software-api";
 import { SOFTWARE, SOFTWARE_IDS } from "./software";
 import { PLATFORMS, PLATFORM_IDS } from "./platforms";
@@ -13,14 +13,15 @@ import { getServerSchedule, setServerSchedule } from "./schedule-api";
 import { ApplyResults } from "./apply-results";
 import { roleLabel } from "./permissions";
 import { Btn, Info, Row, Sheet } from "./ui";
-import { confirmDialog } from "~/lib/dialog-queue";
+import { confirmDialog, promptDialog } from "~/lib/dialog-queue";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : "うまくいきませんでした");
 
-export type SettingKey = "software" | "schedule" | "control" | "members" | "profile" | "promote";
+export type SettingKey = "name" | "address" | "software" | "schedule" | "control" | "members" | "profile" | "promote";
 export type SoftInfo = Awaited<ReturnType<typeof softwareInfo>>;
 export type Perms = { update: boolean; edit: boolean; admin: boolean; remove: boolean };
-type Detail = { id: string; name: string; kind: string; profile: { platform: string; mcVersion: string | null } | null; autoUpdate: boolean };
+type Detail = { id: string; name: string; kind: string; profile: { platform: string; mcVersion: string | null } | null; autoUpdate: boolean; backupConfig: boolean; pingAddress: string;
+  stageTargets: { id: string; name: string }[]; stagedFrom: { id: string; name: string }[] };
 
 export const DAY_NAMES = ["日", "月", "火", "水", "木", "金", "土"];
 export const CONTROL_LABEL: Record<string, string> = { none: "このパネルからはしない", command: "コマンドを実行する", docker: "Docker のコンテナ" };
@@ -38,6 +39,7 @@ export function SettingsRows({ server, perms, soft, version, onOpen }: { server:
   const loadMembers = useServerFn(serverAssignments);
   const loadServers = useServerFn(listServers);
   const setAuto = useServerFn(setAutoUpdate);
+  const setBackup = useServerFn(setBackupConfig);
   const remove = useServerFn(removeServer);
   const [schedule, setSchedule] = useState<Awaited<ReturnType<typeof getServerSchedule>> | null>(null);
   const [control, setControl] = useState("");
@@ -74,15 +76,32 @@ export function SettingsRows({ server, perms, soft, version, onOpen }: { server:
   return (
     <>
       <section className="group">
+        {perms.update && <Row onClick={() => onOpen("name")}>
+          <span className="mid"><span className="ttl">名前</span><span className="sub" translate="no">{server.name}</span></span>
+          <span className="chev" aria-hidden="true">›</span>
+        </Row>}
+        {perms.update && row("address", "問い合わせのアドレス", server.pingAddress || "自動")}
         {row("software", "サーバー本体", !soft ? "確かめています…" : typeof soft === "string" ? soft
           : `${soft.label}${soft.build ? ` · ${soft.mc ? `${soft.mc} · ` : ""}${soft.build}` : ""}`)}
         {p && (perms.edit ? (
           <label className="row">
             <span className="mid"><span className="ttl">自動更新</span><span className="sub">6 時間ごとに、新しい版があれば入れる</span></span>
             <input type="checkbox" className="switch" checked={server.autoUpdate} disabled={busy} aria-label="自動更新"
-              onChange={(e) => { const on = e.target.checked; run(async () => { await setAuto({ data: { serverId: server.id, on } }); await router.invalidate(); }); }} />
+              onChange={async (e) => {
+                const on = e.target.checked;
+                // 検証用サーバーからの反映先は、自動更新をオンにすると検証の前に更新される(v02 と同じく確かめる)
+                if (on && server.stagedFrom.length && !(await confirmDialog({ message: `このサーバーは、検証用サーバー(${server.stagedFrom.map((s) => s.name).join("、")})からの反映先です。自動更新をオンにすると、検証の前に更新されます。オンにしますか?`, ok: "オンにする" }))) return;
+                run(async () => { await setAuto({ data: { serverId: server.id, on } }); await router.invalidate(); });
+              }} />
           </label>
         ) : <div className="row"><span className="mid"><span className="ttl">自動更新</span></span><span className="trail">{server.autoUpdate ? "オン" : "オフ"}</span></div>)}
+        {p && PLATFORMS[p.platform as keyof typeof PLATFORMS]?.type === "plugin" && perms.edit && (
+          <label className="row">
+            <span className="mid"><span className="ttl">設定フォルダを退避する</span><span className="sub">プラグインを入れ替える・外すとき、設定フォルダを残して元に戻せるようにする</span></span>
+            <input type="checkbox" className="switch" checked={server.backupConfig} disabled={busy} aria-label="設定フォルダを退避する"
+              onChange={(e) => { const on = e.target.checked; run(async () => { await setBackup({ data: { serverId: server.id, on } }); await router.invalidate(); }); }} />
+          </label>
+        )}
         {p && schedule && (perms.update || schedule.mode !== "off") && row("schedule", "更新の予約", scheduleText(schedule))}
         {local && row("control", "起動・停止・RCON", CONTROL_LABEL[control] ?? "確かめています…")}
         {perms.admin && members !== null && row("members", "割り当てるメンバー", `${members} 人`)}
@@ -106,16 +125,52 @@ export function SettingsRows({ server, perms, soft, version, onOpen }: { server:
 /** 設定の行を押すと出るシート */
 export function SettingSheet({ kind, server, perms, soft, reloadSoft, onChanged, onClose }:
   { kind: SettingKey; server: Detail; perms: Perms; soft: SoftInfo | string | null; reloadSoft: () => Promise<unknown>; onChanged: () => void; onClose: () => void }) {
-  const title = { software: "サーバー本体", schedule: "更新の予約", control: "起動・停止・RCON", members: "割り当てるメンバー", profile: "アドオンの種類とバージョン", promote: "検証用から本番へ反映" }[kind];
+  const rename = useServerFn(renameServer);
+  const setAddress = useServerFn(setPingAddress);
+  const title = { name: "名前", address: "問い合わせのアドレス", software: "サーバー本体", schedule: "更新の予約", control: "起動・停止・RCON", members: "割り当てるメンバー", profile: "アドオンの種類とバージョン", promote: "検証用から本番へ反映" }[kind];
   return (
     <Sheet title={title} onClose={onClose}>
+      {kind === "name" && <TextSetting value={server.name} label="サーバーの名前" help="このアプリの中での名前です。Pterodactyl・フォルダの名前は変わりません。"
+        save={(v) => rename({ data: { id: server.id, name: v } })} onSaved={() => { onChanged(); onClose(); }} />}
+      {kind === "address" && <TextSetting value={server.pingAddress} label="問い合わせのアドレス" empty placeholder="空なら自動(例 mc.example.com:25565)"
+        help="人数・バージョンを問い合わせるアドレスです。空なら、Pterodactyl の割り当て(フォルダのサーバーはこの PC)から決めます。"
+        save={(v) => setAddress({ data: { id: server.id, address: v } })} onSaved={() => { onChanged(); onClose(); }} />}
       {kind === "software" && <Software id={server.id} admin={perms.update} info={soft} reload={reloadSoft} />}
       {kind === "schedule" && <ServerSchedule id={server.id} admin={perms.update} onSaved={onChanged} />}
       {kind === "control" && <LocalControl id={server.id} onSaved={onChanged} />}
       {kind === "members" && <Members id={server.id} onSaved={onChanged} />}
       {kind === "profile" && <Profile id={server.id} profile={server.profile} editable={perms.update} onSaved={onChanged} />}
-      {kind === "promote" && <CopyServers id={server.id} name={server.name} onDone={onChanged} />}
+      {kind === "promote" && <CopyServers id={server.id} name={server.name} remembered={server.stageTargets.map((s) => s.id)} onDone={onChanged} />}
     </Sheet>
+  );
+}
+
+// 1 行の文字の設定(名前・問い合わせのアドレス)。empty = 空でも保存できる(空 = 自動)
+function TextSetting({ value: initial, label, help, placeholder, empty, save, onSaved }:
+  { value: string; label: string; help: string; placeholder?: string; empty?: boolean; save: (v: string) => Promise<unknown>; onSaved: () => void }) {
+  const router = useRouter();
+  const [value, setValue] = useState(initial);
+  const [error, setError] = useState("");
+  const ok = (empty || !!value.trim()) && value.trim() !== initial;
+  const submit = async () => {
+    try {
+      await save(value);
+      await router.invalidate();
+      onSaved();
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  return (
+    <>
+      <p className="sub">{help}</p>
+      <section className="group">
+        <input className="row" value={value} maxLength={120} placeholder={placeholder} onChange={(e) => setValue(e.target.value)} aria-label={label} translate="no"
+          onKeyDown={(e) => { if (e.key === "Enter" && ok) submit(); }} />
+      </section>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="sheet-foot"><span className="grow" /><Btn kind="pri" onClick={submit} disabled={!ok}>保存</Btn></div>
+    </>
   );
 }
 
@@ -253,12 +308,15 @@ export function CopyModeRow({ mode, onChange, disabled, label = "そろえ方" }
 }
 
 // 検証用から本番へ反映: このサーバーの構成を、選んだほかのサーバーへそろえる
-function CopyServers({ id, name, onDone }: { id: string; name: string; onDone: () => void }) {
+function CopyServers({ id, name, remembered, onDone }: { id: string; name: string; remembered: string[]; onDone: () => void }) {
   const load = useServerFn(listServers);
   const copy = useServerFn(copyServer);
+  const saveTargets = useServerFn(setStageTargets);
+  const router = useRouter();
+  const [remember, setRemember] = useState(true); // 反映先として覚える(次から選んだ状態で開き、概要の「やること」に出す)
   const [others, setOthers] = useState<{ id: string; name: string }[] | null>(null);
   const [mode, setMode] = useState<CopyMode>("add");
-  const [to, setTo] = useState<Set<string>>(new Set());
+  const [to, setTo] = useState<Set<string>>(() => new Set(remembered));
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<Awaited<ReturnType<typeof copyServer>> | null>(null);
   const [error, setError] = useState("");
@@ -272,6 +330,7 @@ function CopyServers({ id, name, onDone }: { id: string; name: string; onDone: (
     setResults(null);
     try {
       setResults(await copy({ data: { from: id, to: [...to], mode } }));
+      if (remember) { await saveTargets({ data: { id, targets: [...to] } }); await router.invalidate(); }
       onDone();
     } catch (e) {
       setError(message(e));
@@ -286,6 +345,9 @@ function CopyServers({ id, name, onDone }: { id: string; name: string; onDone: (
       </p>
       <section className="group">
         <CopyModeRow mode={mode} onChange={setMode} label="反映するときのそろえ方" />
+        <label className="row"><span className="mid"><span className="ttl">反映先として覚える</span><span className="sub">次から選んだ状態で開き、概要の「やること」に出します</span></span>
+          <input type="checkbox" className="switch" checked={remember} onChange={(e) => setRemember(e.target.checked)} aria-label="反映先として覚える" /></label>
+        {remembered.length > 0 && <button type="button" className="row link" disabled={busy} onClick={async () => { await saveTargets({ data: { id, targets: [] } }); await router.invalidate(); onDone(); }}>覚えた反映先を忘れる</button>}
         {others.map((o) => (
           <label className="row" key={o.id}>
             <input type="checkbox" className="ck" checked={to.has(o.id)}
@@ -387,6 +449,8 @@ function ServerSchedule({ id, admin, onSaved }: { id: string; admin: boolean; on
 function LocalControl({ id, onSaved }: { id: string; onSaved: () => void }) {
   const load = useServerFn(localSettings);
   const save = useServerFn(setLocalSettings);
+  const test = useServerFn(testRcon);
+  const move = useServerFn(moveLocalServer);
   const [s, setS] = useState<Awaited<ReturnType<typeof localSettings>> | null>(null);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -414,7 +478,20 @@ function LocalControl({ id, onSaved }: { id: string; onSaved: () => void }) {
   };
   return (
     <>
-      <p className="sub"><span>フォルダ </span><span className="path" translate="no">{s.rootDir}</span>
+      <p className="sub"><span>フォルダ </span><span className="path" translate="no">{s.rootDir}</span>{" "}
+        <button className="link" type="button" disabled={busy} onClick={async () => {
+          const to = await promptDialog({ title: "フォルダの場所を変える", message: "サーバーのフォルダを移したときに、新しい場所を入れます(中身は移しません)。", value: s.rootDir, max: 1000 });
+          if (!to || to === s.rootDir) return;
+          setError("");
+          try {
+            await move({ data: { id, rootDir: to } });
+            setS(await load({ data: { id } }));
+            setNote("フォルダの場所を変えました");
+            onSaved();
+          } catch (e) {
+            setError(message(e));
+          }
+        }}>場所を変える</button>
         <Info>コマンドは、パネルを動かしている PC の、サーバーのフォルダで実行します。Docker のコンテナを使うときは、パネルのコンテナに /var/run/docker.sock をマウントしてください(ほかのコンテナも操作できるようになるので、要るときだけ)。RCON は server.properties で enable-rcon=true にしてください。</Info>
       </p>
       <section className="group">
@@ -442,6 +519,19 @@ function LocalControl({ id, onSaved }: { id: string; onSaved: () => void }) {
       {error && <p className="error" role="alert">{error}</p>}
       <div className="sheet-foot">
         {s.hasRconPassword && <Btn kind="red" sm disabled={busy} onClick={() => submit(true)}>RCON のパスワードを消す</Btn>}
+        {s.hasRconPassword && <Btn sm disabled={busy} onClick={async () => {
+          setBusy(true);
+          setError("");
+          setNote("");
+          try {
+            const r = await test({ data: { id } });
+            setNote(`RCON につながりました${r.reply ? `: ${r.reply}` : ""}`);
+          } catch (e) {
+            setError(message(e));
+          } finally {
+            setBusy(false);
+          }
+        }}>RCON を試す</Btn>}
         <span className="grow" />
         <Btn kind="pri" disabled={busy} onClick={() => submit()}>{busy ? "保存しています…" : "保存"}</Btn>
       </div>

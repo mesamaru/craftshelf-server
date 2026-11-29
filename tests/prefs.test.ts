@@ -160,3 +160,25 @@ describe("ホームのウィジェットの並び", () => {
     expect(await maybeImportV02Dash(t.db, { v02Dir, v03Dir })).toBeNull();
   });
 });
+
+describe("画面の小さな設定(ライブラリの並び順など)", () => {
+  it("本人のアカウントに覚える。知らない値は捨て、渡さなかった項目はそのまま", async () => {
+    const a = t.headers(await t.signUp("Ui A", "ui-a@example.com"));
+    const idOf = async (h: Headers) => (await t.auth.api.getSession({ headers: h }))!.user.id;
+    expect((await prefs.appState(await idOf(a))).ui).toEqual({});
+    expect(await prefs.setUi(a, { libSort: "name" })).toEqual({ libSort: "name" });
+    expect(await prefs.setUi(a, { libSort: "old" })).toEqual({ libSort: "name" }); // 「更新があるもの」は覚えない
+    expect(await prefs.setUi(a, { other: 1 })).toEqual({ libSort: "name" });
+    expect((await prefs.appState(await idOf(a))).ui).toEqual({ libSort: "name" });
+    await expect(prefs.setUi(new Headers({ "x-api-key": "cs_wrongwrongwrong" }), {})).rejects.toMatchObject({ status: 401 });
+  });
+});
+
+describe("はじめの設定ガイドの閉じた・使わない", () => {
+  it("アカウントに覚える。知らない手順の名前・形は捨てる", async () => {
+    const a = t.headers(await t.signUp("Ui S", "ui-s@example.com"));
+    expect(await prefs.setUi(a, { setup: { closed: true, skip: ["storage", "storage", "BAD!", 3] } })).toEqual({ setup: { closed: true, skip: ["storage"] } });
+    expect(await prefs.setUi(a, { lang: "en" })).toEqual({ setup: { closed: true, skip: ["storage"] }, lang: "en" });
+    expect(await prefs.setUi(a, { lang: "fr" })).toMatchObject({ lang: "en" });
+  });
+});

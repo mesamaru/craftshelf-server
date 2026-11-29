@@ -37,6 +37,12 @@ export const server = pgTable(
     // 新しい版の見回り(03.51.00 から): 最後に確かめた時刻と、そのとき知らせた「新しい版」の行(同じものを 2 度知らせない)
     updateCheckedAt: timestamp("update_checked_at"),
     updateNotice: text("update_notice").notNull().default(""),
+    // 人数・バージョンを問い合わせるアドレス(0.04.14 から。「host」か「host:port」。空なら Pterodactyl の割り当て・127.0.0.1 から決める)
+    pingAddress: text("ping_address").notNull().default(""),
+    // 検証用サーバーから構成を反映する先(0.04.29 から。サーバーの ID の JSON の配列。v02 の stage_targets)
+    stageTargets: text("stage_targets").notNull().default("[]"),
+    // 入れ替える・外すときにプラグインの設定フォルダを退避するか(0.04.30 から。v02 の backup_config)
+    backupConfig: boolean("backup_config").notNull().default(true),
   },
   (t) => [
     index("server_team_idx").on(t.teamId),
@@ -132,6 +138,8 @@ export const addonSet = pgTable(
     name: text("name").notNull(),
     createdBy: text("created_by").references(() => user.id, { onDelete: "set null" }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
+    // 0.04.17 から。説明(500 文字まで。v02 の sets.description)
+    description: text("description").notNull().default(""),
   },
   (t) => [index("addon_set_team_idx").on(t.teamId)],
 );
@@ -397,6 +405,8 @@ export const libraryFile = pgTable(
     upstreamVersionId: text("upstream_version_id").notNull().default(""),
     // 03.76.00 から。出どころ(src/lib/origin.ts): upload = 画面・API のアップロード / server = サーバーにあった jar を取り込んだ / upstream = 配布元から保存した / v02 = v02 から取り込んだ("" = 古い行)
     origin: text("origin").notNull().default(""),
+    // 0.04.19 から。版ごとのメモ(v02 の versions.note)
+    note: text("note").notNull().default(""),
   },
   (t) => [index("library_file_item_idx").on(t.itemId), index("library_file_sha_idx").on(t.sha256)],
 );
@@ -600,11 +610,13 @@ export const job = pgTable(
 export const userPref = pgTable("user_pref", {
   userId: text("user_id").primaryKey().references(() => user.id, { onDelete: "cascade" }),
   theme: text("theme"),
-  // 03.63.00 から。背景画像(縮めた画像の data URL。PREF_LIMITS.backgroundBytes まで)と、変えた時刻(画面はこれを URL に付けて読み直す)
+  // 03.63.00 から。背景画像(data URL。15 MB まで)と、変えた時刻(画面はこれを URL に付けて読み直す)
   background: text("background"),
   backgroundAt: timestamp("background_at"),
   // 03.69.00 から。ホームのウィジェットの並び(~/lib/dash の DashLayout の JSON)
   dash: text("dash"),
+  // 0.04.15 から。画面の小さな設定(~/lib/ui-prefs の UiPrefs の JSON。ライブラリの並び順など)
+  ui: text("ui"),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
 

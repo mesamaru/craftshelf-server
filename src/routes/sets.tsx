@@ -8,7 +8,7 @@ import { getSchedule, setSchedule } from "~/lib/schedule-api";
 import { ITEM_TYPES, PLATFORMS, PLATFORM_IDS, mcRange } from "~/lib/platforms";
 import { localDate } from "~/lib/format";
 import { AddonIcon } from "~/lib/type-icon";
-import { addSetDeps, applySet, bindServerSet, createSet, listSets, pinSetItem, removeSet, renameSet, saveSetServerPicks, setMissingDeps, setServerPicks, syncServerSet, toggleSetItem } from "~/lib/sets-api";
+import { addSetDeps, applySet, bindServerSet, createSet, describeSet, listSets, pinSetItem, removeSet, renameSet, saveSetServerPicks, setMissingDeps, setServerPicks, syncServerSet, toggleSetItem } from "~/lib/sets-api";
 import { Btn, Chip, Icon, Info, Menu, Seg, Sheet, fmtSize } from "~/lib/ui";
 import { sourceLabel } from "~/lib/sources";
 import { useCan } from "~/lib/use-can";
@@ -142,6 +142,7 @@ function SetSheet({ set, catalog, elsewhere, edit, local, onChange, onClose }: {
   const toggle = useServerFn(toggleSetItem);
   const plan = useServerFn(zipPlan);
   const rename = useServerFn(renameSet);
+  const describe = useServerFn(describeSet);
   const remove = useServerFn(removeSet);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -170,10 +171,15 @@ function SetSheet({ set, catalog, elsewhere, edit, local, onChange, onClose }: {
     <Sheet title={<span translate="no">{set.name}</span>} label={set.name} onClose={onClose} actions={edit || local ? (
       <Menu disabled={!!busy} items={[
         edit && { label: "名前を変える", onClick: async () => { const n = await promptDialog({ title: "名前を変える", placeholder: "セットの新しい名前", value: set.name, max: 60 }); if (n && n !== set.name) run("rename", () => rename({ data: { id: set.id, name: n } })); } },
+        edit && { label: set.description ? "説明を直す" : "説明を書く", onClick: async () => {
+          const d = await promptDialog({ title: "セットの説明", placeholder: "何に使うセットか(500 文字まで。空で消す)", value: set.description, max: 500, optional: true });
+          if (d !== null && d !== set.description) run("describe", () => describe({ data: { id: set.id, description: d } }));
+        } },
         local && set.items.length > 0 && { label: "zip でダウンロード(保存した版から)", onClick: () => { downloadZip(plan, { setId: set.id }).catch((e) => setError(message(e))); } },
         edit && { label: "セットを消す", danger: true, onClick: async () => { if ((await confirmDialog({ message: `セット「${set.name}」を消しますか?(ライブラリとサーバーはそのままです)`, ok: "消す", danger: true }))) run("remove", async () => { await remove({ data: { id: set.id } }); onClose(); }); } },
       ]} />
     ) : undefined}>
+      {set.description && <p className="sub" translate="no">{set.description}</p>}
       <div className="gtitle">{`中身(${set.items.length} 件)`}</div>
       {types.length > 1 && (
         <div className="chips" role="group" aria-label="種類で絞り込む">
@@ -644,6 +650,8 @@ function Schedule({ editable }: { editable: boolean }) {
 // Modパック(.mrpack・CurseForge の zip)から、ライブラリとセットを作る
 function FromModpack({ onCreated, servers }: { onCreated: () => void; servers: { id: string; name: string }[] }) {
   const [server, setServer] = useState("");
+  const [noSet, setNoSet] = useState(false);
+  const [client, setClient] = useState(false);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -652,10 +660,10 @@ function FromModpack({ onCreated, servers }: { onCreated: () => void; servers: {
     setNote("");
     setError("");
     try {
-      const res = await fetch(`/api/modpack?filename=${encodeURIComponent(file.name)}${server ? `&server=${encodeURIComponent(server)}` : ""}`, { method: "POST", body: file });
+      const res = await fetch(`/api/modpack?filename=${encodeURIComponent(file.name)}${server ? `&server=${encodeURIComponent(server)}` : ""}${noSet ? "&noset=1" : ""}${client ? "&client=1" : ""}`, { method: "POST", body: file });
       const j = await res.json();
       if (!res.ok) throw new Error(j.message ?? "読み込めませんでした");
-      setNote(`セット「${j.name}」を作りました(${j.added} 件)${j.skipped ? `。サーバーでは動かないもの ${j.skipped} 件は飛ばしました` : ""}${j.missing.length ? `。見つからなかったもの: ${j.missing.join("、")}` : ""}${j.overrides ? `。設定ファイルを ${j.overrides.written} 個書き込みました` : ""}`);
+      setNote(`${j.setId ? `セット「${j.name}」を作りました` : `「${j.name}」をライブラリに載せました`}(${j.added} 件)${j.skipped ? `。サーバーでは動かないもの ${j.skipped} 件は飛ばしました` : ""}${j.missing.length ? `。見つからなかったもの: ${j.missing.join("、")}` : ""}${j.overrides ? `。設定ファイルを ${j.overrides.written} 個書き込みました` : ""}`);
       onCreated();
     } catch (e) {
       setError(message(e));
@@ -676,6 +684,8 @@ function FromModpack({ onCreated, servers }: { onCreated: () => void; servers: {
             </select>
           </div>
         )}
+        <label className="row"><span className="mid">セットを作らない(ライブラリに載せるだけ)</span><input type="checkbox" className="switch" checked={noSet} onChange={(e) => setNoSet(e.target.checked)} aria-label="セットを作らない" /></label>
+        <label className="row"><span className="mid">クライアント専用の Mod も載せる(.mrpack)</span><input type="checkbox" className="switch" checked={client} onChange={(e) => setClient(e.target.checked)} aria-label="クライアント専用の Mod も載せる" /></label>
         <label className="row link">
           {busy ? "読み込んでいます…" : "Modパックのファイル(.mrpack・CurseForge の zip)を選ぶ"}
           <input type="file" accept=".mrpack,.zip" hidden disabled={busy} onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) send(f); }} />

@@ -10,7 +10,7 @@ import { sharedLocalEnabled } from "~/lib/servers-api";
 import { getImportReport } from "~/lib/session";
 import { originLabel } from "~/lib/origin";
 import { CHANNELS, type Channel, type ItemSource, isItemSource, pageUrl, sourceLabel } from "~/lib/sources";
-import { removeUploadedFile, uploadedFiles } from "~/lib/uploads-api";
+import { editUploadedFile, moveUploadedFile, removeUploadedFile, uploadedFiles } from "~/lib/uploads-api";
 import { ShareMaker } from "~/lib/share-maker";
 import { saveVersion, setItemSaved, zipPlan } from "~/lib/saved-api";
 import { downloadZip } from "~/lib/zip-download";
@@ -21,6 +21,8 @@ import { listSets, toggleSetItem } from "~/lib/sets-api";
 import { ActionBar, Btn, Chip, Icon, Info, Menu, Sheet, fmtSize } from "~/lib/ui";
 import { SupportBadge, VersionChooser, type VRow, confirmUnsupported } from "~/lib/version-picker";
 import { pageTitle } from "~/lib/titles";
+import { saveMyUi } from "~/lib/prefs-api";
+import { forgetShared } from "~/lib/shared";
 import { itemSub } from "~/lib/item-sub";
 import { confirmDialog, promptDialog } from "~/lib/dialog-queue";
 
@@ -94,7 +96,14 @@ function Library() {
 
   const edit = can({ library: ["edit"] });
   const admin = can({ member: ["update"] });
-  const [f, setF] = useState<Filter>(() => ({ ...NO_FILTER, type: search.type ?? "", nomc: search.f === "nomc" }));
+  // 並び順はアカウントに覚える(v02 と同じ)
+  const [f, setF] = useState<Filter>(() => ({ ...NO_FILTER, sort: user.ui?.libSort ?? NO_FILTER.sort, type: search.type ?? "", nomc: search.f === "nomc" }));
+  const saveUi = useServerFn(saveMyUi);
+  const sortBy = (v: Sort) => {
+    if (v === "old") return checkOld({ sort: "old" });
+    set({ sort: v });
+    saveUi({ data: { libSort: v } }).then(() => forgetShared("app-state"), () => {}); // 覚えられなくても並べ替えは効く
+  };
   const set = (p: Partial<Filter>) => setF((x) => ({ ...x, ...p }));
   const [selecting, setSelecting] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -127,7 +136,7 @@ function Library() {
   useEffect(() => {
     if (search.f === "upd") checkOld({ old: true });
     if (search.f === "deps") toggleDeps();
-  }, []);
+  }, [search.f]); // パレットの「更新を確かめる」は、ライブラリを開いたままでも効く
   // 先に画面を変え、うまくいかなければ読み直す
   const toggleFavorite = (item: CatItem) => {
     setCat((c) => c && { ...c, items: c.items.map((x) => (x.id === item.id ? { ...x, favorite: !item.favorite } : x)) });
@@ -166,7 +175,7 @@ function Library() {
         </div>
       )}
 
-      {cat && cat.items.length > 0 && <Toolbar cat={cat} f={f} set={set} edit={edit} selecting={selecting} onSort={(v) => (v === "old" ? checkOld({ sort: "old" }) : set({ sort: v }))} onSelect={() => (selecting ? stopSelecting() : setSelecting(true))} />}
+      {cat && cat.items.length > 0 && <Toolbar cat={cat} f={f} set={set} edit={edit} selecting={selecting} onSort={sortBy} onSelect={() => (selecting ? stopSelecting() : setSelecting(true))} />}
       {error && <p className="error" role="alert">{error}</p>}
 
       <section className="group items">
@@ -878,6 +887,7 @@ function Files({ item, keep, edit, local, onChange }: { item: CatItem; keep: Cat
   const save = useServerFn(saveVersion);
   const setKeep = useServerFn(setItemSaved);
   const [files, setFiles] = useState<Awaited<ReturnType<typeof uploadedFiles>> | null>(null);
+  const [editing, setEditing] = useState<NonNullable<typeof files>[number] | null>(null); // 情報を直している版
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -909,9 +919,11 @@ function Files({ item, keep, edit, local, onChange }: { item: CatItem; keep: Cat
         <div key={f.id} className="row ver">
           <span className="mid">
             <span className="ttl"><span className="vnum" translate="no">{f.version || f.filename}</span>{n === 0 && <span className="badge ok">最新</span>}</span>
-            <span className="sub"><span translate="no">{f.filename}</span> · {fmtSize(f.size)} · {new Date(f.createdAt).toLocaleString("ja-JP", { dateStyle: "medium", timeStyle: "short" })}{f.loaders.length ? ` · ${f.loaders.join(" / ")}` : ""}{f.origin && !(upstream && f.origin === "upstream") ? ` · ${originLabel(f.origin)}` : ""}</span>
+            <span className="sub"><span translate="no">{f.filename}</span> · {fmtSize(f.size)} · {new Date(f.createdAt).toLocaleString("ja-JP", { dateStyle: "medium", timeStyle: "short" })}{f.loaders.length ? ` · ${f.loaders.join(" / ")}` : ""}{f.origin && !(upstream && f.origin === "upstream") ? ` · ${originLabel(f.origin)}` : ""}{!f.saved && f.mcVersions.length ? ` · MC ${mcRange(f.mcVersions)}` : ""}</span>
+            {f.note && <span className="sub" translate="no">{f.note}</span>}
           </span>
           <a className="rbtn sm" href={`/api/library/files/${f.id}`} download aria-label="ダウンロード" title="ダウンロード"><Icon name="download" /></a>
+          {edit && <button type="button" className="rbtn sm" aria-label="版の情報を直す" title="版の情報を直す" onClick={() => setEditing(f)}><Icon name="edit" /></button>}
           {edit && <button type="button" className="rbtn sm red" aria-label="消す" title="消す"
             onClick={async () => (await confirmDialog({ message: `${f.filename} を消しますか?(保存先からも消えます。サーバーに入っているものはそのままです)`, ok: "消す", danger: true })) && remove({ data: { fileId: f.id } }).then(() => { reload(); onChange(); }, (e) => setError(message(e)))}><Icon name="trash" /></button>}
         </div>
@@ -939,6 +951,62 @@ function Files({ item, keep, edit, local, onChange }: { item: CatItem; keep: Cat
       )}
       {note && <p className="row muted" role="status" translate="no">{note}</p>}
       {error && <p className="row error" role="alert">{error}</p>}
+      {editing && <FileEdit file={editing} type={item.projectType} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); reload(); onChange(); }} />}
     </section>
+  );
+}
+
+// 版の情報を直す(メモ。アップロードした版は版番号・対応する Minecraft も。v02 の版の編集)
+function FileEdit({ file, type, onClose, onSaved }: { file: Awaited<ReturnType<typeof uploadedFiles>>[number]; type: string; onClose: () => void; onSaved: () => void }) {
+  const save = useServerFn(editUploadedFile);
+  const move = useServerFn(moveUploadedFile);
+  const navigate = useNavigate();
+  const [to, setTo] = useState("");
+  // 別の種類の同じ名前のアイテムへ分け、そのアイテムを開く(v02 の版の移動)
+  const split = async () => {
+    try {
+      const r = await move({ data: { fileId: file.id, toType: to } });
+      libraryChanged();
+      onClose();
+      await navigate({ to: "/", search: { item: r.itemId } });
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  const [f, setF] = useState({ version: file.version, mcVersions: file.mcVersions.join(", "), note: file.note });
+  const [error, setError] = useState("");
+  const submit = async () => {
+    try {
+      await save({ data: { fileId: file.id, note: f.note, ...(file.saved ? {} : { version: f.version, mcVersions: f.mcVersions }) } });
+      onSaved();
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  return (
+    <Sheet title={<span translate="no">{file.filename}</span>} label={file.filename} onClose={onClose}>
+      <form className="group form" onSubmit={(e) => (e.preventDefault(), submit())}>
+        {!file.saved && <>
+          <input className="row" placeholder="版(例 1.2.0)" value={f.version} maxLength={60} onChange={(e) => setF({ ...f, version: e.target.value })} aria-label="版" translate="no" />
+          <input className="row" placeholder="対応する Minecraft(例 1.21.1, 1.21.4。空なら分からない)" value={f.mcVersions} onChange={(e) => setF({ ...f, mcVersions: e.target.value })} aria-label="対応する Minecraft" translate="no" />
+        </>}
+        <textarea className="row" rows={4} placeholder="メモ(500 文字まで)" value={f.note} maxLength={500} onChange={(e) => setF({ ...f, note: e.target.value })} aria-label="メモ" translate="no" />
+      </form>
+      {file.saved && <p className="sub">配布元の版を保存したものは、メモだけ直せます。</p>}
+      {!file.saved && (
+        <section className="group">
+          <div className="row">
+            <span>別の種類へ分ける</span>
+            <select className="trail" value={to} aria-label="分ける先の種類" onChange={(e) => setTo(e.target.value)}>
+              <option value="">選んでください</option>
+              {ITEM_TYPE_IDS.filter((t) => t !== type).map((t) => <option key={t} value={t}>{ITEM_TYPES[t]}</option>)}
+            </select>
+            <Btn sm disabled={!to} onClick={split}>分ける</Btn>
+          </div>
+        </section>
+      )}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="sheet-foot"><span className="grow" /><Btn kind="pri" onClick={submit}>保存</Btn></div>
+    </Sheet>
   );
 }

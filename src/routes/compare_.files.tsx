@@ -13,6 +13,9 @@ export const Route = createFileRoute("/compare_/files")({
     if (!context.user) throw redirect({ to: "/login", search: { next: "/compare/files" } });
     return { user: context.user };
   },
+  // from・path: サーバーのファイルの画面から開いたとき(そのサーバーを選び、ファイルを集めたらそのファイルを開く)
+  validateSearch: (s: Record<string, unknown>): { from?: string; path?: string } => ({
+    ...(typeof s.from === "string" && s.from.length <= 64 ? { from: s.from } : {}), ...(typeof s.path === "string" && s.path.length <= 500 ? { path: s.path } : {}) }),
   loader: () => sharedServers(),
   head: () => ({ meta: [{ title: pageTitle("ファイル比較") }] }),
   component: FileCompare,
@@ -25,10 +28,12 @@ type Opened = { path: string; servers: { id: string; name: string; content: stri
 // サーバーの設定ファイルを並べて見比べる(v02 のファイル比較)。基準(左)の中身を、ほかのサーバーへ写せる
 function FileCompare() {
   const servers = Route.useLoaderData();
+  const search = Route.useSearch();
   const load = useServerFn(configFiles);
   const read = useServerFn(readServerFile);
   const save = useServerFn(saveServerFile);
-  const [sel, setSel] = useState<string[]>([]);
+  const [sel, setSel] = useState<string[]>(() => (search.from && servers.some((s) => s.id === search.from) ? [search.from] : []));
+  const [want, setWant] = useState(search.path ?? ""); // 集めたあとで開くファイル
   const [list, setList] = useState<List | null>(null);
   const [onlyDiff, setOnlyDiff] = useState(true);
   const [view, setView] = useState<View>({ mode: "tree", showSame: true, open: new Set() });
@@ -54,10 +59,10 @@ function FileCompare() {
     setList(null);
     setOpened(null);
   };
-  const open = (path: string) => run(async () => {
-    const names = new Map(list!.servers.map((s) => [s.id, s.name]));
+  const open = (path: string, l: List | null = list) => run(async () => {
+    const names = new Map(l!.servers.map((s) => [s.id, s.name]));
     const got = await Promise.all(sel.map(async (id) => {
-      if (!list!.files.find((f) => f.path === path)?.on.includes(id)) return { id, name: names.get(id) ?? "", content: null, error: "" };
+      if (!l!.files.find((f) => f.path === path)?.on.includes(id)) return { id, name: names.get(id) ?? "", content: null, error: "" };
       try {
         return { id, name: names.get(id) ?? "", content: (await read({ data: { id, path } })).content, error: "" };
       } catch (e) {
@@ -80,7 +85,11 @@ function FileCompare() {
       {sel.length < 2 && <section className="group"><div className="row muted">比べるサーバーを 2 台以上選んでください</div></section>}
       {sel.length >= 2 && !list && (
         <section className="group spaced">
-          <button className="row link" type="button" disabled={busy} onClick={() => run(async () => setList(await load({ data: { ids: sel } })))}>
+          <button className="row link" type="button" disabled={busy} onClick={() => run(async () => {
+            const l = await load({ data: { ids: sel } });
+            setList(l);
+            if (want && l.files.some((f) => f.path === want)) { setWant(""); setTimeout(() => open(want, l), 0); }
+          })}>
             {busy ? "設定ファイルを集めています…" : "設定ファイルを集める"}
           </button>
         </section>
@@ -89,6 +98,14 @@ function FileCompare() {
       {list && !opened && <FileList list={list} view={view} setView={setView} busy={busy} onOpen={(p) => { setNote(""); open(p); }} />}
       {opened && (
         <Compare opened={opened} onlyDiff={onlyDiff} setOnlyDiff={setOnlyDiff} busy={busy} note={note} onBack={() => setOpened(null)}
+          onRebase={(col) => { setNote(""); setOpened({ ...opened, servers: [opened.servers[col], ...opened.servers.filter((_, i) => i !== col)] }); }}
+          onCreate={(to, content) => run(async () => {
+            const target = opened.servers.find((s) => s.id === to)!;
+            if (!(await confirmSyntax(opened.path, content))) return;
+            await save({ data: { id: to, path: opened.path, content, base: "", create: true } });
+            setNote(`「${target.name}」に ${opened.path} を作りました。反映にはサーバーの再起動が要ります`);
+            await open(opened.path);
+          })}
           onSave={(to, content) => run(async () => {
             const target = opened.servers.find((s) => s.id === to)!;
             if (target.content === null || !(await confirmSyntax(opened.path, content))) return;
@@ -230,14 +247,36 @@ function joinLines(lines: string[], original: string) {
 
 // 並べて比べる。違う行の「←」で基準の行にし、「直す」でその場で書き換える。変えたサーバーだけ「保存」を出す。
 // 変えたことは Ctrl+Z で戻し、Ctrl+Y(Ctrl+Shift+Z)でやり直せる(続けて打った文字は 1 回で戻す。保存・開き直すと消える)
-function Compare({ opened, onlyDiff, setOnlyDiff, busy, note, onBack, onSave }:
-  { opened: Opened; onlyDiff: boolean; setOnlyDiff: (v: boolean) => void; busy: boolean; note: string; onBack: () => void; onSave: (id: string, content: string) => void }) {
+function Compare({ opened, onlyDiff, setOnlyDiff, busy, note, onBack, onSave, onCreate, onRebase }:
+  { opened: Opened; onlyDiff: boolean; setOnlyDiff: (v: boolean) => void; busy: boolean; note: string; onBack: () => void; onSave: (id: string, content: string) => void;
+    onCreate: (id: string, content: string) => void; onRebase: (col: number) => void }) {
   const [drafts, setDrafts] = useState<(string | null)[]>(() => opened.servers.map((s) => s.content));
+  const [widths, setWidths] = useState<number[]>(() => opened.servers.map(() => 100 / opened.servers.length));
+  const resize = useRef<{ index: number; x: number; tableWidth: number; widths: number[] } | null>(null);
   const [editing, setEditing] = useState<number | null>(null);
   const [past, setPast] = useState<(string | null)[][]>([]);
   const [future, setFuture] = useState<(string | null)[][]>([]);
   const typing = useRef<number | null>(null); // 続けて打っている列
-  useEffect(() => { setDrafts(opened.servers.map((s) => s.content)); setEditing(null); setPast([]); setFuture([]); typing.current = null; }, [opened]);
+  const columns = opened.servers.map((s) => s.id).join("|");
+  useEffect(() => { setDrafts(opened.servers.map((s) => s.content)); setWidths(opened.servers.map(() => 100 / opened.servers.length)); setEditing(null); setPast([]); setFuture([]); typing.current = null; }, [opened, columns]);
+  const resizeColumn = (index: number, e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.type === "pointerdown") {
+      const table = e.currentTarget.closest("table");
+      if (!table) return;
+      resize.current = { index, x: e.clientX, tableWidth: table.getBoundingClientRect().width, widths: [...widths] };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    const start = resize.current;
+    if (!start) return;
+    if (e.type === "pointerup" || e.type === "pointercancel") { resize.current = null; return; }
+    const delta = (e.clientX - start.x) / start.tableWidth * 100;
+    const min = Math.min(8, 80 / start.widths.length);
+    const pair = start.widths[index] + start.widths[index + 1];
+    const left = Math.max(min, Math.min(pair - min, start.widths[index] + delta));
+    const actual = left - start.widths[index];
+    setWidths(start.widths.map((w, i) => i === index ? left : i === index + 1 ? w - actual : w));
+  };
   const [base, ...others] = opened.servers;
   const lines = useMemo(() => drafts.map((d) => splitLines(d ?? "")), [drafts]);
   const rows = useMemo(() => alignAll(lines[0], lines.slice(1)).map((r, idx) => ({ ...r, idx })), [lines]);
@@ -274,13 +313,30 @@ function Compare({ opened, onlyDiff, setOnlyDiff, busy, note, onBack, onSave }:
     return () => document.removeEventListener("keydown", key);
   });
   const changed = (col: number) => drafts[col] !== null && drafts[col] !== opened.servers[col].content;
+  const dirty = drafts.some((_, i) => changed(i));
+  // 前・次の違いへ移る(違う行の位置を順に。いまの行は印を付ける)
+  const trs = useRef(new Map<number, HTMLTableRowElement>());
+  const [at, setAt] = useState<number | null>(null);
+  const diffs = shown.filter((r) => r.diff).map((r) => r.idx);
+  const jump = (step: 1 | -1) => {
+    if (!diffs.length) return;
+    const k = at === null ? (step > 0 ? 0 : diffs.length - 1) : (diffs.indexOf(at) + step + diffs.length) % diffs.length;
+    setAt(diffs[k]);
+    trs.current.get(diffs[k])?.scrollIntoView({ block: "center", behavior: "smooth" });
+  };
   // ほかのサーバー(k)の、その行を基準の行にする: 違う → 書き換える / 無い → 入れる / そのサーバーだけ → 消す
   const take = (idx: number, k: number) => setCol(k + 1, joinLines(takeBase(lines[0], lines[k + 1], rows, idx, k), opened.servers[k + 1].content ?? ""));
   const head = (col: number) => {
     const s = opened.servers[col];
-    if (s.content === null) return null;
+    if (s.content === null) {
+      // このファイルが無いサーバーに、基準の中身で作る(読めなかったときは作らない)
+      return col > 0 && !s.error && drafts[0] !== null
+        ? <button type="button" className="link small" disabled={busy} title="このサーバーに、基準のサーバーと同じ中身でこのファイルを作る" onClick={() => onCreate(s.id, drafts[0]!)}>基準の中身で作る</button>
+        : null;
+    }
     return (
       <>
+        {col > 0 && !dirty && <button type="button" className="link small" disabled={busy} title="このサーバーを基準にして比べ直す" onClick={() => onRebase(col)}>基準にする</button>}
         <button type="button" className="link small" disabled={busy} title="このサーバーのファイルを、その場で書き換える" onClick={() => setEditing(editing === col ? null : col)}>{editing === col ? "直すのをやめる" : "直す"}</button>
         {col > 0 && drafts[0] !== null && drafts[col] !== drafts[0] && (
           <button type="button" className="link small" disabled={busy} title="このサーバーの中身を、基準のサーバーと同じ内容にする(保存するまでサーバーは変わりません)" onClick={() => setCol(col, drafts[0]!)}>基準と同じにする</button>
@@ -299,9 +355,11 @@ function Compare({ opened, onlyDiff, setOnlyDiff, busy, note, onBack, onSave }:
       <div className="bar wrap">
         <Btn sm onClick={onBack}>‹ ファイルの一覧</Btn>
         <strong className="path" translate="no">{opened.path}</strong>
-        <Info>黄色は違う行、赤は基準にあってこのサーバーに無い行、緑はこのサーバーだけにある行です。「←」で基準の行にし(緑の行は「×」で消し)、「直す」でその場で書き換えられます。「保存」を押すまでサーバーは変わりません(保存する前の中身は履歴に残ります)。変えたことは「元に戻す」(Ctrl+Z)・「やり直す」(Ctrl+Y)で戻せます。基準は、上で最初に選んだサーバーです。</Info>
+        <Info>黄色は違う行、赤は基準にあってこのサーバーに無い行、緑はこのサーバーだけにある行です。「←」で基準の行にし(緑の行は「×」で消し)、「直す」でその場で書き換えられます。「保存」を押すまでサーバーは変わりません(保存する前の中身は履歴に残ります)。変えたことは「元に戻す」(Ctrl+Z)・「やり直す」(Ctrl+Y)で戻せます。基準は、上で最初に選んだサーバーです(列の「基準にする」で替えられます)。このファイルが無いサーバーには「基準の中身で作る」で作れます。</Info>
         <span className="spacer" />
         <Chip on={onlyDiff} onClick={() => setOnlyDiff(!onlyDiff)}>違う行だけ</Chip>
+        <Btn sm disabled={!diffs.length} onClick={() => jump(-1)} title="前の違い">↑ 前の違い</Btn>
+        <Btn sm disabled={!diffs.length} onClick={() => jump(1)} title="次の違い">↓ 次の違い</Btn>
         <Btn sm disabled={busy || !past.length} onClick={undo} title="元に戻す(Ctrl+Z)">元に戻す</Btn>
         <Btn sm disabled={busy || !future.length} onClick={redo} title="やり直す(Ctrl+Y)">やり直す</Btn>
       </div>
@@ -314,17 +372,24 @@ function Compare({ opened, onlyDiff, setOnlyDiff, busy, note, onBack, onSave }:
       )}
       <section className="group ports-table diff-table">
         <table>
+          <colgroup>{widths.map((w, i) => <col key={i} style={{ width: `${w}%` }} />)}</colgroup>
           <thead>
             <tr>
-              <th><span translate="no">{base.name}</span><small>基準</small>{head(0)}</th>
-              {others.map((s, k) => <th key={s.id}><span translate="no">{s.name}</span>{changed(k + 1) && <small>変更あり</small>}{head(k + 1)}</th>)}
+              {[base, ...others].map((s, i) => <th key={s.id}><span translate="no">{s.name}</span>{i === 0 ? <small>基準</small> : changed(i) && <small>変更あり</small>}{head(i)}
+                {i < opened.servers.length - 1 && <button type="button" className="col-grip" aria-label="列幅を調整" title="列幅を調整" onPointerDown={(e) => resizeColumn(i, e)} onPointerMove={(e) => resizeColumn(i, e)} onPointerUp={(e) => resizeColumn(i, e)} onPointerCancel={(e) => resizeColumn(i, e)} onKeyDown={(e) => {
+                  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                  e.preventDefault();
+                  const d = (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 5 : 1);
+                  setWidths((old) => { const next = [...old]; const min = Math.min(8, 80 / next.length); const pair = next[i] + next[i + 1]; const left = Math.max(min, Math.min(pair - min, next[i] + d)); next[i + 1] -= left - next[i]; next[i] = left; return next; });
+                }} />}
+              </th>)}
             </tr>
           </thead>
           <tbody>
             {base.content === null && <tr><td colSpan={opened.servers.length} className="muted">{base.error || "基準のサーバーにこのファイルがありません。基準にしたいサーバーを先に選んでください"}</td></tr>}
             {shown.length === 0 && base.content !== null && <tr><td colSpan={opened.servers.length} className="muted">違いはありません</td></tr>}
             {base.content !== null && shown.map((r) => (
-              <tr key={r.idx}>
+              <tr key={r.idx} ref={(el) => { if (el) trs.current.set(r.idx, el); else trs.current.delete(r.idx); }} className={at === r.idx ? "cur" : undefined}>
                 <td className={r.base === null ? "gap" : r.diff ? "base-diff" : ""} translate="no"><code>{r.base === null ? "" : lines[0][r.base]}</code></td>
                 {r.cells.map((c, k) => (
                   <td key={k} className={c.kind} translate="no">

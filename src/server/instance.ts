@@ -101,6 +101,25 @@ async function build() {
     } catch (e) {
       console.error("[v02] サーバーごとの予約の取り込みに失敗しました(v02 のデータはそのままです):", e);
     }
+    const { maybeImportV02Addresses, maybeImportV02BackupConfig, maybeImportV02Stages } = await import("./import-v02");
+    try {
+      const r = await maybeImportV02Addresses(db, env);
+      if (r?.servers.length) console.log(`[v02] 問い合わせのアドレスを引き継ぎました: ${r.servers.join("、")}`);
+    } catch (e) {
+      console.error("[v02] 問い合わせのアドレスの取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
+    try {
+      const r = await maybeImportV02Stages(db, env);
+      if (r?.servers.length) console.log(`[v02] 検証用サーバーの反映先を引き継ぎました: ${r.servers.join("、")}`);
+    } catch (e) {
+      console.error("[v02] 検証用サーバーの反映先の取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
+    try {
+      const r = await maybeImportV02BackupConfig(db, env);
+      if (r?.servers.length) console.log(`[v02] 設定フォルダを退避しない設定を引き継ぎました: ${r.servers.join("、")}`);
+    } catch (e) {
+      console.error("[v02] 設定フォルダの退避の設定の取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
     const { maybeImportV02Channels } = await import("./import-v02");
     try {
       const r = await maybeImportV02Channels(db, env);
@@ -114,6 +133,27 @@ async function build() {
       if (r?.users.length) console.log(`[v02] 見た目の設定を引き継ぎました: ${r.users.join("、")}`);
     } catch (e) {
       console.error("[v02] 見た目の設定の取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
+    const { maybeImportV02Notes } = await import("./import-v02");
+    try {
+      const r = await maybeImportV02Notes(db, env);
+      if (r?.files.length) console.log(`[v02] 版のメモを引き継ぎました: ${r.files.length} 個`);
+    } catch (e) {
+      console.error("[v02] 版のメモの取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
+    const { maybeImportV02SetDescriptions } = await import("./import-v02");
+    try {
+      const r = await maybeImportV02SetDescriptions(db, env);
+      if (r?.sets.length) console.log(`[v02] セットの説明を引き継ぎました: ${r.sets.join("、")}`);
+    } catch (e) {
+      console.error("[v02] セットの説明の取り込みに失敗しました(v02 のデータはそのままです):", e);
+    }
+    const { maybeImportV02Ui } = await import("./import-v02");
+    try {
+      const r = await maybeImportV02Ui(db, env);
+      if (r?.users.length) console.log(`[v02] ライブラリの並び順を引き継ぎました: ${r.users.join("、")}`);
+    } catch (e) {
+      console.error("[v02] ライブラリの並び順の取り込みに失敗しました(v02 のデータはそのままです):", e);
     }
     const { maybeImportV02Backgrounds } = await import("./import-v02");
     try {

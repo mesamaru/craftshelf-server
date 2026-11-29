@@ -30,8 +30,10 @@ const TAG_MAX = 30;
 const TAGS_PER_ITEM = 20;
 // 配布元を中身から探すとき: 1 回に調べる数と、1 つの大きさの上限
 const IDENTIFY_MAX = 100;
+// 前の版に戻せないときの理由(SpigotMC は前の版を配布元から取ってこられないので、保存した版があるときだけ戻せる)
+const NO_PREV = (source: string) => (source === "spigot" ? "SpigotMC の前の版は、ライブラリに保存した版があるときだけ戻せます" : "前の版のファイルが、もう取ってこられません");
 // サーバーの jar の中身のハッシュ(サーバー・場所・大きさ・更新日時ごと。古いものから捨てる)
-const identifyHashes = new Map<string, { sha1: string; fp: number }>();
+const identifyHashes = new Map<string, { sha1: string; sha256: string; fp: number }>();
 const IDENTIFY_BYTES = 100 * 1024 * 1024;
 // 版の一覧(サーバーのアドオンの「入れる」「版を変える」)に出す版の数
 const VERSIONS_LISTED = 100;
@@ -201,7 +203,8 @@ export function modTools(deps: Deps) {
       }
     } else rows = get();
     return (await rows).filter((r) => fits(p, r.filename))
-      .map((r) => ({ ...r, support: sel.manual ? "ok" as const : supportOf(p.mcVersion, r.mcVersions, r.loose), upstream: true, stored: null }));
+      // Hangar の Velocity・Waterfall 向けの版は、その作りで絞って出すので対応とみなす(プロキシは Minecraft の版に依らず、対応の印も無い)
+      .map((r) => ({ ...r, support: sel.manual || (source === "hangar" && hangarPlatform(p.platform) !== "PAPER") ? "ok" as const : supportOf(p.mcVersion, r.mcVersions, r.loose), upstream: true, stored: null }));
   }
   const toChoice = (r: VRow) => ({ projectId: r.projectId, versionId: r.versionId, versionNumber: r.versionNumber, filename: r.filename, url: r.url, sha512: r.sha512, size: r.size, deps: r.deps, upload: undefined });
   // 保存した版を、入れるファイルの形にする(保存先から送る)
@@ -404,7 +407,7 @@ export function modTools(deps: Deps) {
    * 退避できないとき(Mod・フォルダが無い・大きすぎる・読めない)は "" を返し、入れ替える・外すはそのまま続ける
    */
   async function saveConfig(target: Target, p: Profile, jar: string) {
-    if (p.kind || PLATFORMS[p.platform].type !== "plugin") return "";
+    if (p.kind || PLATFORMS[p.platform].type !== "plugin" || !target.row.backupConfig) return ""; // サーバーの設定で退避しないものは退避しない
     const dir = PLATFORMS[p.platform].dir;
     try {
       const name = analyzeJar(await target.client.readBytes(target.remoteId, `${dir}/${jar}`, IDENTIFY_BYTES), jar).name.toLowerCase();
@@ -712,21 +715,21 @@ export function modTools(deps: Deps) {
   }
 
   /**
-   * このアプリで入れていない jar・データパック(only を渡すとその名前だけ)の配布元を、中身から探す(Modrinth は SHA-1、CurseForge はフィンガープリント)。
+   * このアプリで入れていない jar・データパック(only を渡すとその名前だけ)の配布元を、中身から探す(Modrinth は SHA-1、Hangar は SHA-256、CurseForge はフィンガープリント)。
    * 見つかったものは、このアプリで入れたものとして記録し、ライブラリにも載せる
    */
   async function identifyIn(teamId: string, userId: string, target: Target, p: Profile, only?: string) {
     const { row, client, remoteId } = target;
     const known = new Set((await db.select({ f: installedMod.filename }).from(installedMod).where(eq(installedMod.serverId, row.id))).map((r) => r.f));
     const unknown = (await addonsIn(target, p)).filter((f) => !known.has(f.name) && (!only || f.name === only)).slice(0, IDENTIFY_MAX);
-    const hashes: { filename: string; sha1: string; fp: number }[] = [];
+    const hashes: { filename: string; sha1: string; sha256: string; fp: number }[] = [];
     for (const f of unknown) {
       // 同じ名前・大きさ・更新日時の jar は、前に読んだハッシュを使う(比較を開くたびに読み直さない)
       const key = f.modifiedAt ? `${row.id}|${f.dir}/${f.name}|${f.size}|${f.modifiedAt}` : "";
       let h = key ? identifyHashes.get(key) : undefined;
       if (!h) {
         const data = await remote(() => client.readBytes(remoteId, `${f.dir}/${f.name}`, IDENTIFY_BYTES));
-        h = { sha1: createHash("sha1").update(data).digest("hex"), fp: cfFingerprint(data) };
+        h = { sha1: createHash("sha1").update(data).digest("hex"), sha256: createHash("sha256").update(data).digest("hex"), fp: cfFingerprint(data) };
         if (key) {
           if (identifyHashes.size >= 5000) identifyHashes.delete(identifyHashes.keys().next().value!);
           identifyHashes.set(key, h);
@@ -735,14 +738,20 @@ export function modTools(deps: Deps) {
       hashes.push({ filename: f.name, ...h });
     }
     const mr = await fromSource(() => modrinth.byHashes(hashes.map((h) => h.sha1)));
+    // Hangar はプラグインだけ・1 つずつ問い合わせる(つながらなければ、見つからなかったものとして続ける)
+    const hg = new Map<string, Awaited<ReturnType<typeof hangar.byHash>>>();
+    if (hangarPlatform(p.platform)) {
+      for (const h of hashes) if (!mr.has(h.sha1) && h.filename.toLowerCase().endsWith(".jar")) hg.set(h.sha256, await hangar.byHash(h.sha256).catch(() => null));
+    }
     const key = await cfKeyOf(teamId);
-    const rest = hashes.filter((h) => !mr.has(h.sha1)).map((h) => h.fp);
+    const rest = hashes.filter((h) => !mr.has(h.sha1) && !hg.get(h.sha256)).map((h) => h.fp);
     const cf = key && rest.length ? await fromSource(() => curseforgeClient(deps.fetch, key).byFingerprints(rest)) : new Map();
     const found: { filename: string; title: string; source: ItemSource; versionNumber: string }[] = [];
     for (const h of hashes) {
       const m = mr.get(h.sha1);
+      const g = hg.get(h.sha256);
       const c = cf.get(h.fp);
-      const hit = m ? { source: "modrinth" as const, ...m } : c ? { source: "curseforge" as const, ...c } : null;
+      const hit = m ? { source: "modrinth" as const, ...m } : g ? { source: "hangar" as const, ...g } : c ? { source: "curseforge" as const, ...c } : null;
       if (!hit) continue;
       const info = await project(hit.source, hit.projectId, teamId).catch(() => null);
       const title = info?.title || h.filename;
@@ -1042,14 +1051,22 @@ export function libraryService(deps: Deps) {
     },
 
     /** 配布元で、種類(プラグイン・Mod・データパック・リソースパック・シェーダー・Modパック)だけで探す(ライブラリに足すとき)。SpigotMC はプラグインだけ */
-    async searchCatalog(headers: Headers, query: string, type: string, source = "modrinth") {
+    // opts: 動くサーバーの種類(platform。種類が合うときだけ)・Minecraft のバージョン(mc)で絞る(v02 のライブラリから探すときの絞り込み)。SpigotMC は絞れない
+    async searchCatalog(headers: Headers, query: string, type: string, source = "modrinth", opts: { platform?: string; mc?: string } = {}) {
       const { teamId } = await requireTeam(auth, headers);
       if (!isItemType(type)) throw new HttpError(400, "種類を選んでください");
+      const mc = opts.mc?.trim() || null;
+      if (mc && !MC_VERSION.test(mc)) throw new HttpError(400, "バージョンは 1.21.1 や 26.3 のように入力してください");
+      const platform = opts.platform && isPlatform(opts.platform) && PLATFORMS[opts.platform].type === type ? opts.platform : null;
       const src = searchable(source);
       if (src === "spigot" && type !== "plugin") throw new HttpError(400, "SpigotMC で探せるのはプラグインだけです");
       if (src === "hangar" && type !== "plugin") throw new HttpError(400, "Hangar で探せるのはプラグインだけです");
       const cf = src === "curseforge" ? await curseforge(teamId) : null;
-      return fromSource(() => (cf ? cf.searchType(query, type) : src === "spigot" ? spiget.searchAll(query) : src === "hangar" ? hangar.searchAll(query) : modrinth.searchType(query, type)));
+      if (platform && src !== "spigot") {
+        const m = src === "hangar" && hangarPlatform(platform) !== "PAPER" ? null : mc;
+        return fromSource(() => (cf ? cf.search(query, platform, m) : src === "hangar" ? hangar.search(query, platform, m) : modrinth.search(query, platform, m)));
+      }
+      return fromSource(() => (cf ? cf.searchType(query, type, mc) : src === "spigot" ? spiget.searchAll(query) : src === "hangar" ? hangar.searchAll(query) : modrinth.searchType(query, type, mc)));
     },
 
     /** CurseForge の API キーの設定(自分用の版・管理者以上。キーは最後の 4 文字だけ) */
@@ -1337,7 +1354,13 @@ export function libraryService(deps: Deps) {
       const who = await requireTeam(auth, headers);
       const { teamId } = who;
       const { row } = await serverOf(deps, who, id);
-      return { id: row.id, name: row.name, kind: row.kind, profile: await profileOf(row.id), sources: await sourcesOf(teamId), autoUpdate: row.autoUpdate };
+      // 検証用から本番へ: このサーバーの反映先と、このサーバーを反映先にしている検証用サーバー(v02 の stage_targets・staged_from)
+      const ids = (s: string) => { try { const v = JSON.parse(s); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };
+      const scope = await serverScope(deps, who); // 割り当てられていないサーバーの名前は出さない
+      const team = (await db.select({ id: server.id, name: server.name, stage: server.stageTargets }).from(server).where(eq(server.teamId, teamId))).filter((s) => !scope || scope.has(s.id));
+      const stageTargets = team.filter((s) => ids(row.stageTargets).includes(s.id)).map(({ id, name }) => ({ id, name }));
+      const stagedFrom = team.filter((s) => ids(s.stage).includes(row.id)).map(({ id, name }) => ({ id, name }));
+      return { id: row.id, name: row.name, kind: row.kind, profile: await profileOf(row.id), sources: await sourcesOf(teamId), autoUpdate: row.autoUpdate, backupConfig: row.backupConfig, pingAddress: row.pingAddress, stageTargets, stagedFrom };
     },
 
     /** サーバーの種類(paper・fabric など)とバージョンを決める */
@@ -1544,14 +1567,13 @@ export function libraryService(deps: Deps) {
       const { teamId, user } = who;
       const target = await serverOf(deps, who, id);
       const src = sourceOf(source);
-      if (src === "spigot") throw new HttpError(400, "SpigotMC のものは、前の版を取ってこられないので戻せません");
       const p = await targetProfile(teamId, target.row.id, await needProfile(target.row.id), src, projectId);
       const [prev] = await db.select().from(installHistory)
         .where(and(eq(installHistory.serverId, target.row.id), eq(installHistory.source, src), eq(installHistory.projectId, projectId)))
         .orderBy(desc(installHistory.replacedAt)).limit(1);
       if (!prev) throw new HttpError(404, "前の版の記録がありません");
       const file = await fileById(src, projectId, prev.versionId, teamId, p.platform);
-      if (!file) throw new HttpError(404, "前の版のファイルが、もう取ってこられません");
+      if (!file) throw new HttpError(404, NO_PREV(src));
       const now = await db.select({ versionId: installedMod.versionId }).from(installedMod)
         .where(and(eq(installedMod.serverId, target.row.id), eq(installedMod.source, src), eq(installedMod.projectId, projectId)));
       const r = await installInto(teamId, user.id, target, p, src, projectId, { file, depth: 0 });
@@ -1580,9 +1602,9 @@ export function libraryService(deps: Deps) {
         return {
           id: c.id, action: c.action, title: c.title, iconUrl: icons.get(c.title) ?? "", type: isDatapackFile(c.added || removed?.filename || "") ? "datapack" : prof ? PLATFORMS[prof.platform].type : "plugin", at: c.at.toISOString(), by: by ?? "", added: c.added, removed: removed?.filename ?? "",
           version: removed?.versionNumber ?? "", undone: c.undone, config: !!c.configBackup, extract: false, status: "",
-          // 外したもの・新しく入れたもの・無効と有効の切り替えは戻せる。更新は前の版を取ってこられるもの(SpigotMC 以外)だけ
+          // 外したもの・新しく入れたもの・無効と有効の切り替えは戻せる。更新は前の版の記録があるもの(SpigotMC は保存した版があるときだけ。戻すときに確かめる)
           undoable: !c.undone && (c.action === "外す" || c.action === "無効にする" || c.action === "有効にする" || (c.action === "入れる" && !!c.added)
-            || (c.action === "更新" && !!removed?.versionId && removed.source !== "spigot")),
+            || (c.action === "更新" && !!removed?.versionId)),
         };
       });
     },
@@ -1616,9 +1638,9 @@ export function libraryService(deps: Deps) {
       } else if (c.action === "入れる" && c.added) {
         if (files.some((f) => f.name === c.added)) await remote(() => client.deleteFiles(remoteId, dir, [c.added]));
         await db.delete(installedMod).where(and(eq(installedMod.serverId, row.id), eq(installedMod.filename, c.added)));
-      } else if (c.action === "更新" && removed?.versionId && removed.source && removed.projectId && isItemSource(removed.source) && removed.source !== "spigot") {
+      } else if (c.action === "更新" && removed?.versionId && removed.source && removed.projectId && isItemSource(removed.source)) {
         const file = await fileById(removed.source, removed.projectId, removed.versionId, teamId, q.platform);
-        if (!file) throw new HttpError(404, "前の版のファイルが、もう取ってこられません");
+        if (!file) throw new HttpError(404, NO_PREV(removed.source));
         await installInto(teamId, user.id, target, q, removed.source, removed.projectId, { file, depth: 0 });
         await db.insert(serverHold).values({ serverId: row.id, source: removed.source, projectId: removed.projectId, createdBy: user.id }).onConflictDoNothing();
       } else if ((c.action === "無効にする" || c.action === "有効にする") && removed && c.added) {

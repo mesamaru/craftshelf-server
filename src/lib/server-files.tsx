@@ -1,5 +1,5 @@
 // サーバーの詳細の「ファイル」「コンソール」タブ: 設定ファイルを直す(履歴から戻せる)・最近のログ・コマンドを送る
-import { useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { extractCancel, extractPlan, extractStart, extractState, fileHistory, listFiles, readServerFile, saveServerFile, sendCommand, serverLogs } from "./files-api";
@@ -12,6 +12,9 @@ import { confirmDialog } from "~/lib/dialog-queue";
 const message = (e: unknown) => (e instanceof Error ? e.message : "うまくいきませんでした");
 
 /** 最近のログとコマンド。「自動で読み直す」のあいだは、Pterodactyl は 15 秒・フォルダのサーバーは 4 秒ごとに読み直す */
+// 送ったコマンド(サーバーごと・新しいものが後ろ・50 個まで)。↑↓ で呼び戻す。タブを移っても、画面を開いているあいだは覚えておく
+const sentCommands = new Map<string, string[]>();
+
 export function Console({ id, local }: { id: string; local: boolean }) {
   const load = useServerFn(serverLogs);
   const send = useServerFn(sendCommand);
@@ -23,7 +26,18 @@ export function Console({ id, local }: { id: string; local: boolean }) {
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
   const [sendError, setSendError] = useState("");
+  const [reply, setReply] = useState(""); // RCON の返事(フォルダ・エージェントのサーバー)
   const box = useRef<HTMLPreElement>(null);
+  const back = useRef(-1); // 呼び戻している位置(-1 = 入力中)
+  const recall = (e: KeyboardEvent) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const hist = sentCommands.get(id) ?? [];
+    const at = Math.max(-1, Math.min(hist.length - 1, back.current + (e.key === "ArrowUp" ? 1 : -1)));
+    if (at === back.current) return;
+    e.preventDefault();
+    back.current = at;
+    setCmd(at < 0 ? "" : hist[hist.length - 1 - at]);
+  };
   const reload = () => load({ data: { id } }).then((d) => { setData(d); setError(""); }, (e) => setError(message(e)));
   useEffect(() => {
     reload();
@@ -39,8 +53,13 @@ export function Console({ id, local }: { id: string; local: boolean }) {
     setBusy(true);
     setSendError("");
     setNote("");
+    setReply("");
     try {
-      await send({ data: { id, command: cmd } });
+      const r = await send({ data: { id, command: cmd } });
+      setReply(r.reply ?? "");
+      const hist = (sentCommands.get(id) ?? []).filter((c) => c !== cmd);
+      sentCommands.set(id, [...hist, cmd].slice(-50));
+      back.current = -1;
       setNote(`送りました: ${cmd}`);
       setCmd("");
       setTimeout(reload, 1500);
@@ -67,11 +86,12 @@ export function Console({ id, local }: { id: string; local: boolean }) {
           : lines.map((l, i) => <span key={i} translate="no" className={/\b(ERROR|SEVERE|FATAL)\b|Exception/.test(l) ? "err" : /\bWARN(ING)?\b/.test(l) ? "warn" : ""}>{l + "\n"}</span>)}
       </pre>
       <form className="cmd" onSubmit={(e) => (e.preventDefault(), submit())}>
-        <input className="input" placeholder="例 say こんにちは(先頭の / は要りません)" value={cmd} maxLength={500} onChange={(e) => setCmd(e.target.value)} aria-label="コマンド" />
+        <input className="input" placeholder="例 say こんにちは(先頭の / は要りません)" value={cmd} maxLength={500} onChange={(e) => { setCmd(e.target.value); back.current = -1; }} onKeyDown={recall} aria-label="コマンド" />
         <button className="btn pri" type="submit" disabled={busy || !cmd.trim()}>{busy ? "送っています…" : "送る"}</button>
-        <Info>サーバーが動いているときだけ送れます。結果は上のログに出ます(少し遅れて読み直します)。</Info>
+        <Info>サーバーが動いているときだけ送れます。結果は上のログに出ます(少し遅れて読み直します)。↑↓ キーで、前に送ったコマンドを呼び戻せます。</Info>
       </form>
       {note && <p className="muted" role="status" translate="no">{note}</p>}
+      {reply && <pre className="console reply" translate="no" aria-label="RCON の返事">{reply}</pre>}
       {sendError && <p className="error" role="alert">{sendError}</p>}
     </>
   );
@@ -83,6 +103,9 @@ const Aside = () => <span className="tag" title="CraftShelf が、外したり�
 
 type Listing = Awaited<ReturnType<typeof listFiles>>;
 type Opened = Awaited<ReturnType<typeof readServerFile>>;
+
+// よく開くもの(v02 と同じ)。/ で終わるものはフォルダ
+const QUICK = ["server.properties", "plugins/", "config/", "ops.json", "whitelist.json"];
 
 /** 設定ファイル: フォルダをたどって開き、広く直す(保存の前に書き方を確かめる。保存する前の中身は履歴に残る) */
 export function Files({ id }: { id: string }) {
@@ -127,6 +150,7 @@ export function Files({ id }: { id: string }) {
         <div className="cmd">
           <Btn sm disabled={!!busy} onClick={() => run("check", async () => { const e = await syntaxError(opened.path, text); if (e) throw new Error(e); setNote("書き方に問題はありません"); })}>書き方を確かめる</Btn>
           <Btn sm disabled={!!busy} onClick={() => setHist(true)}>{`履歴(${opened.history.length})`}</Btn>
+          <Link className="btn sm" to="/compare/files" search={{ from: id, path: opened.path }} title="このファイルを、ほかのサーバーのものと並べて比べる">ほかのサーバーと比べる</Link>
           <Link to="/compare/files" className="btn sm">ファイル比較</Link>
           <span className="grow" />
           <Btn sm disabled={!!busy || !changed} onClick={() => setText(opened.content)}>元に戻す</Btn>
@@ -174,6 +198,9 @@ export function Files({ id }: { id: string }) {
         <button className="chip" type="button" translate="no" onClick={() => go("")}>/</button>
         {parts.map((p, i) => <button key={i} className="chip" type="button" translate="no" onClick={() => go(parts.slice(0, i + 1).join("/"))}>{p}/</button>)}
         <Info>テキストの設定ファイル(.properties・.yml・.json・.toml など、512 KB まで)を開いて直せます。保存する前の中身は履歴に残り、そこから戻せます。圧縮ファイル(.zip・.tar・.tar.gz・.tgz)は「展開」で、安全を確かめてから展開できます。</Info>
+      </div>
+      <div className="chips" aria-label="近道">
+        {QUICK.map((q) => <button key={q} className="chip" type="button" translate="no" disabled={!!busy} onClick={() => (q.endsWith("/") ? go(q.slice(0, -1)) : open(q))}>{q}</button>)}
       </div>
       <section className="group">
         {!listing && !error && <div className="row muted">読み込んでいます…</div>}

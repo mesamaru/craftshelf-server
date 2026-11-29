@@ -13,6 +13,7 @@ import type { Db } from "./db";
 import * as schema from "./db/schema";
 import { decryptV02Secret } from "./legacy";
 import { checkRoot } from "./local";
+import { parseAddress } from "./mcping";
 import { type FetchLike, checkPublicUrl } from "./net";
 import { hint, open, seal } from "./secrets";
 import { modrinthClient } from "./modrinth";
@@ -32,7 +33,7 @@ export type ImportReport = {
 const SOFT: Record<string, Platform | null> = {
   paper: "paper", purpur: "purpur", folia: "folia", leaf: "paper", pufferfish: "paper", spigot: "spigot", bukkit: "spigot",
   velocity: "velocity", bungeecord: "bungeecord", waterfall: "bungeecord", fabric: "fabric", quilt: "quilt", forge: "forge",
-  neoforge: "neoforge", sponge: null, vanilla: null, mohist: null, arclight: null,
+  neoforge: "neoforge", sponge: "sponge", vanilla: null, mohist: null, arclight: null,
 };
 const ROLE: Record<string, string> = { admin: "admin", editor: "editor", viewer: "viewer" };
 
@@ -688,6 +689,83 @@ export async function maybeImportV02Schedules(db: Db, opts: { v02Dir: string; v0
   }
 }
 
+// 設定フォルダを退避しない(0.04.30 から。v02 の servers.backup_config = 0)。検証用サーバーの反映先の取り込みのあとで一度だけ
+export const backupConfigReportPath = (v03Dir: string) => join(v03Dir, "import-v02-backup-config.json");
+
+export async function maybeImportV02BackupConfig(db: Db, opts: { v02Dir: string; v03Dir: string; dataDir?: string }): Promise<{ at: string; servers: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(stageReportPath(opts.v03Dir)) || existsSync(backupConfigReportPath(opts.v03Dir))) return null;
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), servers: [] as string[] };
+    for (const s of has(v02, "servers", "backup_config") ? all(v02, "SELECT * FROM servers WHERE backup_config = 0 ORDER BY id") : []) {
+      const ids = await v03ServerIds(db, s, opts);
+      for (const serverId of ids) await db.update(schema.server).set({ backupConfig: false }).where(eq(schema.server.id, serverId));
+      if (ids.length) report.servers.push(str(s.name));
+    }
+    writeFileSync(backupConfigReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
+
+// 検証用サーバーの反映先(0.04.29 から。v02 の servers.stage_targets = v02 のサーバーの番号の並び)。問い合わせのアドレスの取り込みのあとで一度だけ。
+// v03 で決め直したもの(空でないもの)は変えない
+export const stageReportPath = (v03Dir: string) => join(v03Dir, "import-v02-stage.json");
+
+export async function maybeImportV02Stages(db: Db, opts: { v02Dir: string; v03Dir: string; dataDir?: string }): Promise<{ at: string; servers: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(addressReportPath(opts.v03Dir)) || existsSync(stageReportPath(opts.v03Dir))) return null;
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), servers: [] as string[] };
+    const rows = has(v02, "servers", "stage_targets") ? all(v02, "SELECT * FROM servers ORDER BY id") : [];
+    const byId = new Map(rows.map((s) => [Number(s.id), s]));
+    for (const s of rows) {
+      let ids: unknown = [];
+      try { ids = JSON.parse(str(s.stage_targets) || "[]"); } catch { /* 読めなければ飛ばす */ }
+      if (!Array.isArray(ids) || !ids.length) continue;
+      const to: string[] = [];
+      for (const n of ids) { const t = byId.get(Number(n)); if (t) to.push(...(await v03ServerIds(db, t, opts))); }
+      if (!to.length) continue;
+      for (const serverId of await v03ServerIds(db, s, opts)) {
+        await db.update(schema.server).set({ stageTargets: JSON.stringify([...new Set(to)].filter((x) => x !== serverId).sort()) })
+          .where(and(eq(schema.server.id, serverId), eq(schema.server.stageTargets, "[]")));
+      }
+      report.servers.push(str(s.name));
+    }
+    writeFileSync(stageReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
+
+// 問い合わせのアドレス(0.04.14 から。v02 の servers.address)。サーバーごとの予約の取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
+// 読めないアドレス・v03 で決め直したもの(空でないもの)は変えない
+export const addressReportPath = (v03Dir: string) => join(v03Dir, "import-v02-address.json");
+
+export async function maybeImportV02Addresses(db: Db, opts: { v02Dir: string; v03Dir: string; dataDir?: string }): Promise<{ at: string; servers: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(scheduleReportPath(opts.v03Dir)) || existsSync(addressReportPath(opts.v03Dir))) return null;
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), servers: [] as string[] };
+    for (const s of has(v02, "servers", "address") ? all(v02, "SELECT * FROM servers WHERE address IS NOT NULL AND address != '' ORDER BY id") : []) {
+      const a = str(s.address).trim();
+      if (!parseAddress(a)) continue;
+      const ids = await v03ServerIds(db, s, opts);
+      for (const serverId of ids) await db.update(schema.server).set({ pingAddress: a }).where(and(eq(schema.server.id, serverId), eq(schema.server.pingAddress, "")));
+      if (ids.length) report.servers.push(str(s.name));
+    }
+    writeFileSync(addressReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
+
 // 受け取る版(03.56.00 から。v02 01.19 の「正式版だけ / ベータ版も」)。サーバーごとの予約の取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
 // v02 の全体の設定(stable_only)をチームの既定に、アイテムごとの設定(item_sources.channel)を、同じ配布元・プロジェクトのライブラリのものに
 export const channelReportPath = (v03Dir: string) => join(v03Dir, "import-v02-channel.json");
@@ -712,6 +790,63 @@ export async function maybeImportV02Channels(db: Db, opts: { v02Dir: string; v03
       report.items.push(...rows.map((r) => r.title));
     }
     writeFileSync(channelReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
+
+// セットの説明(0.04.17 から。v02 の sets.description)。ライブラリ・セットの取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
+// セットは名前で対応させる(取り込みと同じ)。v03 で説明を書いたものは上書きしない
+export const setDescReportPath = (v03Dir: string) => join(v03Dir, "import-v02-set-description.json");
+
+export async function maybeImportV02SetDescriptions(db: Db, opts: { v02Dir: string; v03Dir: string }): Promise<{ at: string; sets: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(libraryReportPath(opts.v03Dir)) || existsSync(setDescReportPath(opts.v03Dir))) return null;
+  const [team] = await db.select({ id: schema.organization.id }).from(schema.organization).orderBy(asc(schema.organization.createdAt)).limit(1);
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), sets: [] as string[] };
+    for (const s of team && has(v02, "sets", "description") ? all(v02, "SELECT name, description FROM sets WHERE description != '' ORDER BY id") : []) {
+      const name = (str(s.name) || "セット").slice(0, 60);
+      const done = await db.update(schema.addonSet).set({ description: str(s.description).trim().slice(0, 500) })
+        .where(and(eq(schema.addonSet.teamId, team.id), eq(schema.addonSet.name, name), eq(schema.addonSet.description, ""))).returning({ id: schema.addonSet.id });
+      if (done.length) report.sets.push(name);
+    }
+    writeFileSync(setDescReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
+
+// ライブラリの並び順(0.04.15 から。v02 の個人設定の sort)。見た目の取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
+// v03 で並び順をもう決めた人は上書きしない。「更新があるもの」(upd)は v03 では覚えないので引き継がない
+export const uiReportPath = (v03Dir: string) => join(v03Dir, "import-v02-ui.json");
+const V02_SORT: Record<string, string> = { "fav:1": "fav", "name:1": "name", "added:-1": "new", "size:-1": "size", "count:-1": "count" };
+
+export async function maybeImportV02Ui(db: Db, opts: { v02Dir: string; v03Dir: string }): Promise<{ at: string; users: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(prefsReportPath(opts.v03Dir)) || existsSync(uiReportPath(opts.v03Dir))) return null;
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), users: [] as string[] };
+    for (const u of has(v02, "users", "prefs") ? all(v02, "SELECT id, username, prefs FROM users") : []) {
+      let p: Row = {};
+      try {
+        p = JSON.parse(str(u.prefs) || "{}") as Row;
+      } catch { /* 読めない設定は飛ばす */ }
+      const libSort = V02_SORT[str(p.sort)];
+      if (!libSort) continue;
+      const [v03] = await db.select({ id: schema.user.id }).from(schema.user).where(eq(schema.user.email, `u${str(u.id)}@v02.craftshelf.invalid`));
+      if (!v03) continue;
+      const [row] = await db.select({ ui: schema.userPref.ui }).from(schema.userPref).where(eq(schema.userPref.userId, v03.id));
+      if (row?.ui) continue;
+      const ui = JSON.stringify({ libSort });
+      await db.insert(schema.userPref).values({ userId: v03.id, ui }).onConflictDoUpdate({ target: schema.userPref.userId, set: { ui } });
+      report.users.push(str(u.username));
+    }
+    writeFileSync(uiReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
     return report;
   } finally {
     v02.close();
@@ -997,7 +1132,7 @@ export function maybeImportV02SelfUpdate(opts: { v02Dir: string; v03Dir: string 
 
 // 背景画像(03.63.00 から。v02 の「マイ画像」= テーマ custom の users.prefs.bg_file、CONFIG_DIR/backgrounds/ のファイル)。
 // 見た目の設定の取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。v03 で背景画像を一度でも決めた人は上書きしない。
-// v03 では縮めずに置ける大きさ(PREF_LIMITS.backgroundBytes)までなので、大きいものは引き継がず理由を残す(画面で選び直すと縮めて保存する)
+// v03 では元の大きさで置ける上限(PREF_LIMITS.backgroundBytes)までなので、大きいものは引き継がず理由を残す
 export const backgroundReportPath = (v03Dir: string) => join(v03Dir, "import-v02-background.json");
 const V02_BG = /^u\d+-[0-9a-f]{16}\.(png|jpg|webp|gif)$/;
 
@@ -1084,6 +1219,28 @@ const v02CanonicalDep = (name: string) => {
   const n = name.trim();
   return n.toLowerCase() === "fabric" || /^fabric(-api-base|-[a-z0-9]+(-[a-z0-9]+)*-v\d+)$/.test(n.toLowerCase()) ? "fabric-api" : n;
 };
+
+// 版ごとのメモ(0.04.19 から。v02 の versions.note)。配布元のファイルの取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
+// 版は中身(sha256)で対応させる。v03 でメモを書いたものは上書きしない
+export const noteReportPath = (v03Dir: string) => join(v03Dir, "import-v02-note.json");
+
+export async function maybeImportV02Notes(db: Db, opts: { v02Dir: string; v03Dir: string }): Promise<{ at: string; files: string[] } | null> {
+  const dbFile = join(opts.v02Dir, "index.db");
+  if (!existsSync(dbFile) || !existsSync(savedReportPath(opts.v03Dir)) || existsSync(noteReportPath(opts.v03Dir))) return null;
+  const v02 = new DatabaseSync(dbFile, { readOnly: true });
+  try {
+    const report = { at: new Date().toISOString(), files: [] as string[] };
+    for (const v of has(v02, "versions", "note") ? all(v02, "SELECT filename, sha256, note FROM versions WHERE note != '' AND sha256 != '' ORDER BY id") : []) {
+      const done = await db.update(schema.libraryFile).set({ note: str(v.note).trim().slice(0, 500) })
+        .where(and(eq(schema.libraryFile.sha256, str(v.sha256)), eq(schema.libraryFile.note, ""))).returning({ id: schema.libraryFile.id });
+      if (done.length) report.files.push(str(v.filename));
+    }
+    writeFileSync(noteReportPath(opts.v03Dir), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
+    return report;
+  } finally {
+    v02.close();
+  }
+}
 
 // 前提の手での紐付け(03.64.00 から。v02 の dep_links = 保存先 × 前提の名前 → アイテム)。配布元のファイルの取り込みのあとで一度だけ(前に取り込んだパネルも、次の起動で)。
 // v02 の各アイテムのいちばん新しい版の depends に紐付けた名前があれば、v03 では「そのアイテムの前提は紐付け先のアイテム」(library_dep)にする。

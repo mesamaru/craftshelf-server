@@ -9,7 +9,7 @@ import type { Db } from "./db";
 import { agentServer, localServer, member, memberServer, memberServerLimit, pteroConnection, server, serverProfile, serverSoftware, user as userTable } from "./db/schema";
 import { HttpError, requireTeam } from "./guard";
 import { type FetchLike, UnsafeUrlError, checkPublicUrl, isPublicAddress } from "./net";
-import { type Ping, gamePort, ping } from "./mcping";
+import { type Ping, gamePort, parseAddress, ping } from "./mcping";
 import { POWER_SIGNALS, type PowerSignal, PteroError, type Resources, archiverOf, forgetPteroReadsFor, inBackground, pteroClient } from "./ptero";
 import { eventService } from "./events";
 import { checkRoot, detectFromJar, localClient } from "./local";
@@ -113,7 +113,7 @@ export async function serverOf(deps: Deps, who: Who | string, id: string) {
   if (s.kind === "agent") {
     const [a] = await deps.db.select().from(agentServer).where(eq(agentServer.serverId, s.id));
     if (!a || !deps.agents) throw new HttpError(404, "エージェントのサーバーの設定が見つかりません");
-    return { row: s, client: agentClient(deps.agents, a.agentId, a.key) as unknown as PteroClient, remoteId: s.id };
+    return { row: s, client: agentClient(deps.agents, a.agentId, a.key, deps.fetch) as unknown as PteroClient, remoteId: s.id };
   }
   if (s.kind !== "ptero" || !s.pteroConnectionId || !s.remoteId) throw new HttpError(400, "このサーバーはまだ操作できません");
   const { client } = await connectionOf(deps, teamId, s.pteroConnectionId);
@@ -152,6 +152,9 @@ export function serverService(deps: Deps) {
   /** Minecraft の Server List Ping(人数・名前の一部・応答の速さ)。つながらなければ null */
   async function pingOf(row: typeof server.$inferSelect, client: PteroClient, remoteId: string): Promise<Ping | null> {
     try {
+      // 手で入れたアドレスがあれば、そこに問い合わせる(サービス版は公開されたアドレスだけ)
+      const manual = row.pingAddress ? parseAddress(row.pingAddress) : null;
+      if (manual) return await ping(manual.host, manual.port, { publicOnly: deps.allowPrivate ? undefined : isPublicAddress });
       if (row.kind === "agent") return await (client as unknown as { ping: () => Promise<Ping> }).ping();
       if (row.kind === "local") return await ping("127.0.0.1", gamePort(await client.readFile(remoteId, "server.properties")));
       let a = addresses.get(row.id);
@@ -418,6 +421,30 @@ export function serverService(deps: Deps) {
       return { id, profile: found };
     },
 
+    /** フォルダのサーバーの場所を変える(サーバーのフォルダを移したとき。管理者以上だけ。入れたものの記録はそのまま) */
+    async moveLocal(headers: Headers, id: string, rootDir: string) {
+      const who = await requireTeam(auth, headers, { server: ["update"], ...HOST_ADMIN });
+      if (!deps.local) throw new HttpError(400, "フォルダのサーバーは、自分で動かす CraftShelf だけで使えます");
+      await needServerAccess(deps, who, id);
+      const [l] = await db.select({ name: server.name, rootDir: localServer.rootDir }).from(localServer).innerJoin(server, eq(localServer.serverId, server.id))
+        .where(and(eq(server.id, id), eq(server.teamId, who.teamId)));
+      if (!l) throw new HttpError(404, "フォルダのサーバーが見つかりません");
+      let root: string;
+      try {
+        root = checkRoot(rootDir, deps.local.dataDir);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      if (root === l.rootDir) return { rootDir: root };
+      const dup = await db.select({ id: localServer.serverId }).from(localServer).innerJoin(server, eq(localServer.serverId, server.id))
+        .where(and(eq(server.teamId, who.teamId), eq(localServer.rootDir, root)));
+      if (dup.length) throw new HttpError(400, "このフォルダのサーバーは、もう追加しています");
+      await db.update(localServer).set({ rootDir: root, updatedAt: new Date() }).where(eq(localServer.serverId, id));
+      statusMemo.delete(`${who.teamId}:${id}`);
+      await record({ teamId: who.teamId, userId: who.user.id, kind: "admin", action: "フォルダのサーバーの場所を変える", target: l.name, detail: `${l.rootDir} → ${root}` });
+      return { rootDir: root };
+    },
+
     /** フォルダのサーバーの起動・停止・RCON の設定(パスワードは返さない。管理者以上だけ) */
     async localSettings(headers: Headers, id: string) {
       const who = await requireTeam(auth, headers, { server: ["update"], ...HOST_ADMIN });
@@ -448,6 +475,39 @@ export function serverService(deps: Deps) {
       await db.update(localServer).set(set).where(eq(localServer.serverId, id));
       await record({ teamId, userId: user.id, kind: "admin", action: "起動・停止の設定を変える", target: l.name,
         detail: { none: "設定しない", command: "コマンド", docker: `Docker(${container})` }[input.control] });
+    },
+
+    /** 検証用サーバーから構成を反映する先を覚える(v02 の stage_targets。チームのほかのサーバーだけ) */
+    async setStageTargets(headers: Headers, id: string, targets: string[]) {
+      const who = await requireTeam(auth, headers, { server: ["update"] });
+      await needServerAccess(deps, who, id);
+      const team = new Set((await db.select({ id: server.id }).from(server).where(eq(server.teamId, who.teamId))).map((s) => s.id));
+      if (!team.has(id)) throw new HttpError(404, "サーバーが見つかりません");
+      const list = [...new Set(targets)].filter((t) => t !== id && team.has(t)).sort();
+      await db.update(server).set({ stageTargets: JSON.stringify(list) }).where(eq(server.id, id));
+      return { targets: list };
+    },
+
+    /** 人数・バージョンを問い合わせるアドレスを決める(空なら自動。「host」か「host:port」) */
+    async setPingAddress(headers: Headers, id: string, address: string) {
+      const who = await requireTeam(auth, headers, { server: ["update"] });
+      await needServerAccess(deps, who, id);
+      const a = address.trim();
+      if (a && !parseAddress(a)) throw new HttpError(400, "アドレスは mc.example.com か mc.example.com:25565 のように入力してください");
+      const r = await db.update(server).set({ pingAddress: a }).where(and(eq(server.id, id), eq(server.teamId, who.teamId))).returning({ name: server.name });
+      if (r.length === 0) throw new HttpError(404, "サーバーが見つかりません");
+      statusMemo.delete(`${who.teamId}:${id}`);
+      await record({ teamId: who.teamId, userId: who.user.id, kind: "admin", action: "問い合わせのアドレスを変える", target: r[0].name, detail: a || "自動" });
+    },
+
+    /** 保存した RCON の設定で list を送り、返事を返す(「RCON を試す」。つながらなければ理由の 502) */
+    async testRcon(headers: Headers, id: string) {
+      const who = await requireTeam(auth, headers, { server: ["update"], ...HOST_ADMIN });
+      await needServerAccess(deps, who, id);
+      const target = await serverOf(deps, who, id);
+      if (target.row.kind !== "local") throw new HttpError(400, "RCON を試せるのは、フォルダのサーバーだけです");
+      const reply: unknown = await remote(() => target.client.command(target.remoteId, "list"));
+      return { reply: String(reply ?? "").replace(/§./g, "").slice(0, 2000) };
     },
 
     /** 動いているか・CPU・メモリと、Minecraft のサーバーの人数・名前の一部・応答の速さ(ping。つながらなければ null)。5 秒のあいだは前の結果を返す */
@@ -486,6 +546,18 @@ export function serverService(deps: Deps) {
       statusMemo.delete(`${teamId}:${id}`); // 操作の前後で状態が変わる(続けて読む画面には、取り直した結果を返す)
       await remote(() => client.power(remoteId, signal));
       await record({ teamId, userId: user.id, kind: "power", action: POWER_LABEL[signal], target: row.name });
+    },
+
+    /** サーバーの名前を変える(このアプリの中の名前だけ。Pterodactyl・フォルダの名前は変えない) */
+    async renameServer(headers: Headers, id: string, name: string) {
+      const who = await requireTeam(auth, headers, { server: ["update"] });
+      await needServerAccess(deps, who, id);
+      const n = name.trim().slice(0, 60);
+      if (!n) throw new HttpError(400, "名前を入力してください");
+      const [old] = await db.select({ name: server.name }).from(server).where(and(eq(server.id, id), eq(server.teamId, who.teamId)));
+      if (!old) throw new HttpError(404, "サーバーが見つかりません");
+      await db.update(server).set({ name: n }).where(and(eq(server.id, id), eq(server.teamId, who.teamId)));
+      await record({ teamId: who.teamId, userId: who.user.id, kind: "admin", action: "サーバーの名前を変える", target: `${old.name} → ${n}` });
     },
 
     async removeServer(headers: Headers, id: string) {

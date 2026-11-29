@@ -40,6 +40,26 @@ export const powerServer = createServerFn({ method: "POST" })
   .validator(z.object({ id: z.string().min(1).max(64), signal: z.enum(["start", "stop", "restart", "kill"]) }))
   .handler(async ({ data }) => (await svc()).power(headers(), data.id, data.signal));
 
+export const moveLocalServer = createServerFn({ method: "POST" })
+  .validator(z.object({ id: z.string().min(1).max(64), rootDir: z.string().min(1).max(1000) }))
+  .handler(async ({ data }) => (await svc()).moveLocal(headers(), data.id, data.rootDir));
+
+export const setStageTargets = createServerFn({ method: "POST" })
+  .validator(z.object({ id: z.string().min(1).max(64), targets: z.array(z.string().max(64)).max(200) }))
+  .handler(async ({ data }) => (await svc()).setStageTargets(headers(), data.id, data.targets));
+
+export const setPingAddress = createServerFn({ method: "POST" })
+  .validator(z.object({ id: z.string().min(1).max(64), address: z.string().max(300) }))
+  .handler(async ({ data }) => (await svc()).setPingAddress(headers(), data.id, data.address));
+
+export const testRcon = createServerFn({ method: "POST" })
+  .validator(id)
+  .handler(async ({ data }) => (await svc()).testRcon(headers(), data.id));
+
+export const renameServer = createServerFn({ method: "POST" })
+  .validator(z.object({ id: z.string().min(1).max(64), name: z.string().max(100) }))
+  .handler(async ({ data }) => (await svc()).renameServer(headers(), data.id, data.name));
+
 export const removeServer = createServerFn({ method: "POST" })
   .validator(id)
   .handler(async ({ data }) => (await svc()).removeServer(headers(), data.id));

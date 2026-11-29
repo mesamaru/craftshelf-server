@@ -9,7 +9,7 @@ import { eq, inArray } from "drizzle-orm";
 import { signupOpen } from "~/server/auth";
 import { addonSet, addonSetItem, libraryFile, libraryItem, localServer, pteroConnection, server, serverProfile, storageTarget } from "~/server/db/schema";
 import * as schema from "~/server/db/schema";
-import { maybeImportV02, maybeImportV02AutoUpdate, maybeImportV02Backups, maybeImportV02Channels, maybeImportV02Deps, maybeImportV02Kinds, maybeImportV02Library, maybeImportV02Perms, maybeImportV02Pins, maybeImportV02Prefs, maybeImportV02Saved, maybeImportV02Schedules, maybeImportV02Shares, maybeImportV02Software, type ImportReport } from "~/server/import-v02";
+import { maybeImportV02, maybeImportV02AutoUpdate, maybeImportV02Backups, maybeImportV02Channels, maybeImportV02Deps, maybeImportV02Kinds, maybeImportV02Library, maybeImportV02Perms, maybeImportV02Pins, maybeImportV02Prefs, maybeImportV02Saved, maybeImportV02Schedules, maybeImportV02Shares, maybeImportV02Addresses, maybeImportV02Stages, maybeImportV02BackupConfig, maybeImportV02Ui, maybeImportV02SetDescriptions, maybeImportV02Notes, maybeImportV02Software, type ImportReport } from "~/server/import-v02";
 import { totpCode } from "~/server/legacy";
 import { shareService } from "~/server/shares";
 import { open } from "~/server/secrets";
@@ -46,8 +46,8 @@ function makeV02(dir: string) {
   user.run("Owner", V02.scrypt, "admin", "2025-01-02T03:04:05Z", "[]", "", 0);
   user.run("編集者", V02.pbkdf2, "editor", "2025-02-01T00:00:00Z", "[\"storage\"]", TOTP, 1);
   user.run("viewer", V02.scrypt, "viewer", "2025-03-01T00:00:00Z", "[]", "", 0);
-  d.prepare("UPDATE users SET prefs=? WHERE username='Owner'").run(JSON.stringify({ theme: "nether", bg_dim: 30, bg_blur: 8, skin: "glass" }));
-  d.prepare("UPDATE users SET prefs=? WHERE username='viewer'").run(JSON.stringify({ theme: "mint" }));
+  d.prepare("UPDATE users SET prefs=? WHERE username='Owner'").run(JSON.stringify({ theme: "nether", bg_dim: 30, bg_blur: 8, skin: "glass", sort: "added:-1" }));
+  d.prepare("UPDATE users SET prefs=? WHERE username='viewer'").run(JSON.stringify({ theme: "mint", sort: "upd:1" }));
   d.exec("ALTER TABLE users ADD COLUMN ptero_servers TEXT");
   d.prepare("UPDATE users SET ptero_servers=? WHERE username='viewer'").run(JSON.stringify(["abcd1234"])); // v02.23 の割り当て
   const set = d.prepare("INSERT INTO settings (key, value) VALUES (?,?)");
@@ -72,6 +72,13 @@ function makeV02(dir: string) {
   for (const col of ["sched_mode TEXT NOT NULL DEFAULT 'off'", "sched_time TEXT NOT NULL DEFAULT '04:00'", "sched_dow INTEGER NOT NULL DEFAULT 0", "sched_restart INTEGER NOT NULL DEFAULT 1"]) d.exec(`ALTER TABLE servers ADD COLUMN ${col}`);
   d.exec("UPDATE servers SET sched_mode='weekly', sched_time='02:15', sched_dow=6, sched_restart=0 WHERE identifier='local-1'");
   d.exec("UPDATE servers SET sched_mode='daily' WHERE identifier='abcd1234'");
+  d.exec("ALTER TABLE servers ADD COLUMN address TEXT NOT NULL DEFAULT ''"); // 問い合わせのアドレス
+  d.exec("UPDATE servers SET address='mc.example.com:25570' WHERE identifier='abcd1234'");
+  d.exec("UPDATE servers SET address='not a host' WHERE identifier='local-1'");
+  d.exec("ALTER TABLE servers ADD COLUMN stage_targets TEXT NOT NULL DEFAULT '[]'"); // 検証用サーバーの反映先
+  d.exec("ALTER TABLE servers ADD COLUMN backup_config INTEGER NOT NULL DEFAULT 1");
+  d.exec("UPDATE servers SET backup_config=0 WHERE identifier='local-1'");
+  d.exec("UPDATE servers SET stage_targets=(SELECT '[' || id || ']' FROM servers WHERE identifier='local-1') WHERE identifier='abcd1234'");
   set.run("backup_target_id", "1");
   set.run("backup_keep", "7");
   // 保存先: 1 = パネルの中 / 2 = SMB(v03 はまだつなげない)。自作は 1 に、NASだけ は 2 にだけ版がある
@@ -96,6 +103,10 @@ function makeV02(dir: string) {
       (6,'modrinth','MURABITO','村人','https://modrinth.com/datapack/murabito');
     INSERT INTO sets (name, owner_id) VALUES ('ロビー', 1);
     INSERT INTO set_items VALUES (1,1,5),(1,3,6),(1,4,2),(1,6,NULL);
+    ALTER TABLE sets ADD COLUMN description TEXT NOT NULL DEFAULT '';
+    ALTER TABLE versions ADD COLUMN note TEXT NOT NULL DEFAULT '';
+    UPDATE versions SET note='LuckPerms の試し' WHERE sha256='aaa';
+    UPDATE sets SET description='ロビーのサーバー用' WHERE id=1;
     ALTER TABLE item_sources ADD COLUMN channel TEXT NOT NULL DEFAULT '';
     UPDATE item_sources SET channel='release' WHERE item_id=3;
     INSERT INTO settings (key, value) VALUES ('stable_only', '0'), ('auto_download', '1');
@@ -321,6 +332,37 @@ describe("v02 のサーバーごとの予約の取り込み", () => {
   });
 });
 
+describe("v02 の問い合わせのアドレスの取り込み", () => {
+  it("読めるアドレスだけを引き継ぐ。一度だけ", async () => {
+    const r = (await maybeImportV02Addresses(t.db, { v02Dir, v03Dir, dataDir: v03Dir }))!;
+    expect(r.servers).toEqual(["サバイバル"]);
+    const rows = await t.db.select({ name: server.name, a: server.pingAddress }).from(server);
+    expect(rows.find((x) => x.name === "サバイバル")?.a).toBe("mc.example.com:25570");
+    expect(rows.find((x) => x.name === "家のサーバー")?.a).toBe("");
+    expect(await maybeImportV02Addresses(t.db, { v02Dir, v03Dir, dataDir: v03Dir })).toBeNull();
+    expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
+  });
+});
+
+describe("v02 の検証用サーバーの反映先の取り込み", () => {
+  it("v02 のサーバーの番号を v03 のサーバーに置き換えて引き継ぐ。一度だけ", async () => {
+    const r = (await maybeImportV02Stages(t.db, { v02Dir, v03Dir, dataDir: v03Dir }))!;
+    expect(r.servers).toEqual(["サバイバル"]);
+    const rows = await t.db.select({ id: server.id, name: server.name, st: server.stageTargets }).from(server);
+    const home = rows.find((x) => x.name === "家のサーバー")!;
+    expect(JSON.parse(rows.find((x) => x.name === "サバイバル")!.st)).toEqual([home.id]);
+    expect(await maybeImportV02Stages(t.db, { v02Dir, v03Dir, dataDir: v03Dir })).toBeNull();
+  });
+
+  it("設定フォルダを退避しないサーバーを引き継ぐ。一度だけ", async () => {
+    expect((await maybeImportV02BackupConfig(t.db, { v02Dir, v03Dir, dataDir: v03Dir }))!.servers).toEqual(["家のサーバー"]);
+    const rows = await t.db.select({ name: server.name, b: server.backupConfig }).from(server);
+    expect(rows.find((x) => x.name === "家のサーバー")?.b).toBe(false);
+    expect(rows.find((x) => x.name === "サバイバル")?.b).toBe(true);
+    expect(await maybeImportV02BackupConfig(t.db, { v02Dir, v03Dir, dataDir: v03Dir })).toBeNull();
+  });
+});
+
 describe("v02 の受け取る版の取り込み", () => {
   it("全体の「ベータ版も」をチームの既定に、アイテムごとの設定をライブラリのものに引き継ぐ。一度だけ", async () => {
     const r = (await maybeImportV02Channels(t.db, { v02Dir, v03Dir }))!;
@@ -345,6 +387,29 @@ describe("v02 の見た目の取り込み", () => {
     expect(of("編集者")).toMatchObject({ preset: "aurora", dim: 0, blur: 0 });
     expect(of("viewer")).toMatchObject({ preset: "standard" });
     expect(await maybeImportV02Prefs(t.db, { v02Dir, v03Dir })).toBeNull();
+    expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
+  });
+});
+
+describe("v02 のセットの説明の取り込み", () => {
+  it("同じ名前のセットに説明を引き継ぐ。一度だけ", async () => {
+    const r = (await maybeImportV02SetDescriptions(t.db, { v02Dir, v03Dir }))!;
+    expect(r.sets).toEqual(["ロビー"]);
+    const [row] = await t.db.select({ d: schema.addonSet.description }).from(schema.addonSet).where(eq(schema.addonSet.name, "ロビー"));
+    expect(row.d).toBe("ロビーのサーバー用");
+    expect(await maybeImportV02SetDescriptions(t.db, { v02Dir, v03Dir })).toBeNull();
+    expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
+  });
+});
+
+describe("v02 のライブラリの並び順の取り込み", () => {
+  it("v03 の並び順に置き換えて引き継ぐ(「更新があるもの」は引き継がない)。一度だけ", async () => {
+    const r = (await maybeImportV02Ui(t.db, { v02Dir, v03Dir }))!;
+    expect(r.users).toEqual(["Owner"]);
+    const rows = await t.db.select({ name: schema.user.name, ui: schema.userPref.ui }).from(schema.userPref).innerJoin(schema.user, eq(schema.userPref.userId, schema.user.id));
+    expect(JSON.parse(rows.find((x) => x.name === "Owner")!.ui!)).toEqual({ libSort: "new" });
+    expect(rows.find((x) => x.name === "viewer")?.ui ?? null).toBeNull();
+    expect(await maybeImportV02Ui(t.db, { v02Dir, v03Dir })).toBeNull();
     expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
   });
 });
@@ -411,6 +476,17 @@ describe("v02 の配布元のファイルの取り込み", () => {
     ]);
     expect((await t.db.select({ o: schema.libraryFile.origin }).from(schema.libraryFile).innerJoin(libraryItem, eq(libraryItem.id, schema.libraryFile.itemId)).where(eq(libraryItem.source, "modrinth"))).map((f) => f.o)).toEqual(["v02", "v02", "v02"]);
     expect(await maybeImportV02Saved(t.db, { v02Dir, v03Dir, secret: TEST_SECRET, fetch: fake })).toBeNull();
+    expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
+  });
+});
+
+describe("v02 の版のメモの取り込み", () => {
+  it("同じ中身の版にメモを引き継ぐ。一度だけ", async () => {
+    const r = (await maybeImportV02Notes(t.db, { v02Dir, v03Dir }))!;
+    expect(r.files).toEqual(["LuckPerms-5.4.jar"]);
+    const rows = await t.db.select({ note: schema.libraryFile.note }).from(schema.libraryFile).where(eq(schema.libraryFile.sha256, "aaa"));
+    expect(rows.map((x) => x.note)).toEqual(["LuckPerms の試し"]);
+    expect(await maybeImportV02Notes(t.db, { v02Dir, v03Dir })).toBeNull();
     expect(fileHash(join(v02Dir, "index.db"))).toBe(v02Hash);
   });
 });

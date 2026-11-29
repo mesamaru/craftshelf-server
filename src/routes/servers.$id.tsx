@@ -1,11 +1,11 @@
 import { type ReactNode, useEffect, useState } from "react";
-import { Link, createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { Link, createFileRoute, redirect, useNavigate, useRouter } from "@tanstack/react-router";
 import { LIBRARY_CHANGED } from "~/lib/library-add";
 import { useServerFn } from "@tanstack/react-start";
-import { identifyMods, libraryCatalog, serverChanges, undoChange, installMod, installedMods, modUpdates, removeMod, rollbackMod, searchMods, serverDetail, serverMissingDeps, setModEnabled, setModHold } from "~/lib/library-api";
+import { identifyMods, libraryCatalog, serverChanges, undoChange, installMod, installedMods, modUpdates, removeMod, rollbackMod, searchMods, serverDetail, serverMissingDeps, setModEnabled, setModHold, setProfile } from "~/lib/library-api";
 import { importServerFile } from "~/lib/uploads-api";
 import { ApplyResults } from "~/lib/apply-results";
-import { ITEM_TYPES, PLATFORMS, STATE_LABELS, kindLabel, kindsOf, supportOf } from "~/lib/platforms";
+import { ITEM_TYPES, MC_VERSION, PLATFORMS, STATE_LABELS, kindLabel, kindsOf, supportOf } from "~/lib/platforms";
 import { SupportBadge, type VArgs, VersionChooser, type VRow } from "~/lib/version-picker";
 import { AddonIcon } from "~/lib/type-icon";
 import { listServers, powerServer } from "~/lib/servers-api";
@@ -123,7 +123,8 @@ function ServerPage() {
       <Tabs label="サーバーの画面" value={shown} options={tabs} onChange={go} />
       {shown === "overview" && <Overview {...addons} st={st} state={state} control={control} server={server} soft={soft} onPower={() => refresh(server.id)}
         onSoftware={() => setSheet("software")} onProfile={() => setSheet("profile")} canProfile={perms.update} onTab={go}
-        onSetup={server.kind === "local" && perms.update && perms.admin ? () => { go("settings"); setSheet("control"); } : undefined} />}
+        onSetup={server.kind === "local" && perms.update && perms.admin ? () => { go("settings"); setSheet("control"); } : undefined}
+        stage={server.stageTargets} onPromote={perms.edit ? () => { go("settings"); setSheet("promote"); } : undefined} />}
       {shown === "addons" && <Addons {...addons} onProfile={() => setSheet("profile")} canProfile={perms.update} />}
       {shown === "files" && (files === null ? <p className="muted">読み込んでいます…</p> : files ? <Files id={server.id} />
         : <section className="group"><div className="row muted">設定ファイルを見る・直すのは、チームの管理者とオーナーだけです(チームの設定で、編集者にも許せます)。</div></section>)}
@@ -181,8 +182,9 @@ type AddonProps = {
 };
 
 // 概要: 起動・再起動・停止、人数・CPU・メモリ・応答、やること(押すと直せる)、最近の変更
-function Overview({ st, state, control, server, soft, onPower, onSoftware, onTab, onSetup, ...a }:
-  AddonProps & { st: Status | null; state: string; control: boolean; server: { id: string; name: string }; soft: SoftInfo | string | null; onPower: () => void; onSoftware: () => void; onTab: (t: Tab) => void; onSetup?: () => void }) {
+function Overview({ st, state, control, server, soft, onPower, onSoftware, onTab, onSetup, stage, onPromote, ...a }:
+  AddonProps & { st: Status | null; state: string; control: boolean; server: { id: string; name: string }; soft: SoftInfo | string | null; onPower: () => void; onSoftware: () => void; onTab: (t: Tab) => void; onSetup?: () => void;
+    stage: { id: string; name: string }[]; onPromote?: () => void }) {
   const run = useServerFn(updateServers);
   const install = useServerFn(installMod);
   const [busy, setBusy] = useState("");
@@ -204,7 +206,23 @@ function Overview({ st, state, control, server, soft, onPower, onSoftware, onTab
     }
   };
   const info = typeof soft === "object" ? soft : null;
-  const todo = (a.profile && a.updates && n > 0 ? 1 : 0) + (a.deps?.missing.length ?? 0) + (a.deps?.unmet.length ?? 0) + (info?.update ? 1 : 0) + (a.profile ? 0 : 1);
+  // 問い合わせで分かった Minecraft のバージョン(「Paper 1.21.4」など)が、アドオンのバージョンと違えば、ワンクリックで合わせる(プロキシは除く)
+  const seen = p?.version.split(/\s+/).find((w) => MC_VERSION.test(w)) ?? "";
+  const proxy = a.profile?.platform === "velocity" || a.profile?.platform === "bungeecord";
+  const mcGap = a.profile && !proxy && seen && seen !== a.profile.mcVersion ? seen : "";
+  const router = useRouter();
+  const saveProfile = useServerFn(setProfile);
+  // ワールドの保存が 7 日より前・まだ無い(v02 と同じ。操作できる人だけ。読めなければ出さない)
+  const loadWorlds = useServerFn(worldBackups);
+  const [world, setWorld] = useState<{ at: string | null; scheduled: boolean } | null>(null);
+  useEffect(() => {
+    if (!control) return;
+    loadWorlds({ data: { id: a.id } }).then((w) => setWorld(w.available && !w.error ? { at: w.backups.filter((b) => b.ok).map((b) => b.at).sort().pop() ?? null, scheduled: w.settings.mode !== "off" } : null), () => setWorld(null));
+  }, [a.id, control]);
+  const worldDays = world?.at ? Math.floor((Date.now() - Date.parse(world.at)) / 86_400_000) : null;
+  const worldOld = !!world && (worldDays === null || worldDays > 7);
+  const promote = !!onPromote && stage.length > 0; // 検証した構成を本番へ広げる(v02 と同じ)
+  const todo = (promote ? 1 : 0) + (worldOld ? 1 : 0) + (mcGap ? 1 : 0) + (a.profile && a.updates && n > 0 ? 1 : 0) + (a.deps?.missing.length ?? 0) + (a.deps?.unmet.length ?? 0) + (info?.update ? 1 : 0) + (a.profile ? 0 : 1);
   return (
     <>
       {control && <Power server={server} state={state} onPower={onPower} onSetup={onSetup} />}
@@ -226,6 +244,17 @@ function Overview({ st, state, control, server, soft, onPower, onSoftware, onTab
                 <span className="badge upd">種類</span>
                 <span className="mid"><span className="ttl">種類が決まっていません</span><span className="sub">決めると、アドオンを探して入れられます</span></span>
                 {a.canProfile && <Btn kind="tint" sm onClick={a.onProfile}>決める</Btn>}
+              </div>
+            )}
+            {mcGap && a.profile && (
+              <div className="row">
+                <span className="badge upd">MC</span>
+                <span className="mid"><span className="ttl" translate="no">{`Minecraft ${mcGap} で動いています`}</span>
+                  <span className="sub">{`アドオンを探すときのバージョンは ${a.profile.mcVersion || "未設定"} です`}</span></span>
+                {a.canProfile && <Btn kind="tint" sm disabled={!!busy} onClick={() => act("mc", async () => {
+                  await saveProfile({ data: { id: a.id, platform: a.profile!.platform, mcVersion: mcGap } });
+                  await router.invalidate();
+                })}>{busy === "mc" ? "合わせています…" : `${mcGap} にする`}</Btn>}
               </div>
             )}
             {a.profile && !a.updates && <div className="row muted">更新を確かめています…</div>}
@@ -259,6 +288,21 @@ function Overview({ st, state, control, server, soft, onPower, onSoftware, onTab
                   {busy === `dep:${d.projectId}` ? "入れています…" : "入れる"}</Btn>}
               </div>
             ))}
+            {promote && (
+              <Row onClick={onPromote}>
+                <span className="badge upd">反映</span>
+                <span className="mid"><span className="ttl">検証した構成を本番へ広げる</span><span className="sub" translate="no">{`${stage.map((s) => s.name).join("、")} へ`}</span></span>
+                <span className="chev" aria-hidden="true">›</span>
+              </Row>
+            )}
+            {worldOld && (
+              <Row onClick={() => onTab("backup")}>
+                <span className="badge upd">保存</span>
+                <span className="mid"><span className="ttl">{worldDays === null ? "ワールドをまだ保存していません" : `ワールドの保存が ${worldDays} 日前です`}</span>
+                  {!world!.scheduled && <span className="sub">予約なし</span>}</span>
+                <span className="chev" aria-hidden="true">›</span>
+              </Row>
+            )}
             {info?.update && (
               <Row onClick={onSoftware}>
                 <span className="badge ok">本体</span>
@@ -297,6 +341,7 @@ function Addons(a: AddonProps) {
   const [busy, setBusy] = useState("");
   const [found, setFound] = useState("");
   const [err, setErr] = useState("");
+  const [rolled, setRolled] = useState(""); // 前の版に戻したもの(再起動を出す)
   if (!a.profile) {
     return (
       <section className="group">
@@ -396,7 +441,7 @@ function Addons(a: AddonProps) {
               {edit && (
                 <Menu label={`${m.title ?? m.filename} の操作`} disabled={!!busy} items={[
                   m.projectId && m.source && !m.disabled && { label: "版を変える", onClick: () => setVersionsOf(m) },
-                  m.canRollback && m.projectId && m.source && !m.disabled && { label: "前の版に戻す", onClick: async () => (await confirmDialog({ message: `${m.title} を前の版に戻しますか?(戻したあとは「更新を止める」になります)`, ok: "戻す", danger: true })) && run(`rb:${m.filename}`, () => rollback({ data: { id, projectId: m.projectId!, source: m.source as Source } })) },
+                  m.canRollback && m.projectId && m.source && !m.disabled && { label: "前の版に戻す", onClick: async () => (await confirmDialog({ message: `${m.title} を前の版に戻しますか?(戻したあとは「更新を止める」になります)`, ok: "戻す", danger: true })) && run(`rb:${m.filename}`, async () => { await rollback({ data: { id, projectId: m.projectId!, source: m.source as Source } }); setRolled(m.title ?? m.filename); }) },
                   m.projectId && m.source && { label: m.held ? "止めるのをやめる" : "更新を止める", onClick: () => run(`hold:${m.filename}`, () => hold({ data: { id, projectId: m.projectId!, source: m.source as Source, hold: !m.held } })) },
                   a.local && !m.projectId && { label: "ライブラリに取り込む", onClick: () => run(`imp:${m.filename}`, () => importFile({ data: { id, filename: m.filename } })) },
                   { label: m.disabled ? "有効にする" : "無効にする", onClick: () => run(`tg:${m.filename}`, () => toggle({ data: { id, filename: m.filename, enable: m.disabled } })) },
@@ -420,6 +465,7 @@ function Addons(a: AddonProps) {
           </button>
         )}
         {found && <p className="row muted" role="status" translate="no">{found}</p>}
+        {rolled && <RestartHint id={id} what={`${rolled} を前の版に戻しました`} onClose={() => setRolled("")} />}
         {(a.error || err) && <p className="row error" role="alert">{a.error || err}</p>}
       </section>
 
@@ -728,6 +774,7 @@ function Changes({ id, edit, items, onChange, limit, onMore }: { id: string; edi
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [undone, setUndone] = useState(false); // 元に戻したあと(再起動を出す)
   // 開いた直後と、アドオンの一覧が読めたあとで 2 回走るので、続けて読むときは共有する(書き込みのあとは取り直す。src/lib/shared.ts)
   useEffect(() => { shared(`changes:${id}`, () => load({ data: { id } }), 3000).then(setList, (e) => setError(message(e))); }, [id, items]);
   const cut = limit ?? 10;
@@ -767,6 +814,7 @@ function Changes({ id, edit, items, onChange, limit, onMore }: { id: string; edi
               setError("");
               try {
                 await undo({ data: { id, changeId: c.id } });
+                setUndone(true);
                 onChange();
               } catch (e) {
                 setError(message(e));
@@ -780,8 +828,22 @@ function Changes({ id, edit, items, onChange, limit, onMore }: { id: string; edi
       {list && list.length > cut && (onMore
         ? <button className="row link" type="button" onClick={onMore}>{`すべて見る(${list.length} 件)`}</button>
         : <button className="row link" type="button" onClick={() => setOpen((x) => !x)}>{open ? "閉じる" : `すべて見る(${list.length} 件)`}</button>)}
+      {undone && <RestartHint id={id} what="元に戻しました" onClose={() => setUndone(false)} />}
       {error && <p className="row error" role="alert">{error}</p>}
     </section>
+  );
+}
+
+// 元に戻した・前の版に戻したあと: 反映には再起動が要るので、その場で再起動できるようにする(v02 の「戻すときに再起動」。起動と停止ができる人だけ動く)
+function RestartHint({ id, what, onClose }: { id: string; what: string; onClose: () => void }) {
+  const power = useServerFn(powerServer);
+  const [state, setState] = useState<"" | "busy" | "done" | string>("");
+  return (
+    <div className="row">
+      <span className="mid"><span className="ttl">{what}</span><span className="sub">{state === "done" ? "再起動しました" : state && state !== "busy" ? state : "反映には、サーバーの再起動が要ります"}</span></span>
+      {state !== "done" && <Btn sm kind="tint" disabled={state === "busy"} onClick={() => { setState("busy"); power({ data: { id, signal: "restart" } }).then(() => setState("done"), (e) => setState(message(e))); }}>{state === "busy" ? "再起動しています…" : "再起動する"}</Btn>}
+      <button type="button" className="rbtn sm" aria-label="閉じる" onClick={onClose}><Icon name="close" /></button>
+    </div>
   );
 }
 

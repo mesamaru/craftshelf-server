@@ -92,6 +92,7 @@ describe("jar の名前から種類とバージョン", () => {
     expect(detectFromJar("fabric-server-mc.1.21.1-loader.0.16.9-launcher.1.0.1.jar")).toEqual({ platform: "fabric", mcVersion: "1.21.1" });
     expect(detectFromJar("purpur-26.3-2400.jar")).toEqual({ platform: "purpur", mcVersion: "26.3" });
     expect(detectFromJar("velocity-3.4.0.jar")).toEqual({ platform: "velocity", mcVersion: null });
+    expect(detectFromJar("spongevanilla-1.21.4.jar")).toEqual({ platform: "sponge", mcVersion: "1.21.4" });
     expect(detectFromJar("server.jar")).toEqual({ platform: null, mcVersion: null });
   });
 });
@@ -111,6 +112,16 @@ describe("フォルダのサーバーを追加する", () => {
     expect((await servers.listServers(owner)).map((s) => [s.name, s.connection])).toEqual([["家のサーバー", "フォルダ"]]);
     expect(await code(servers.addLocal(owner, { rootDir: root, name: "" }))).toBe(400);
     expect((await servers.browseHost(owner, root)).entries.map((e) => e.name)).toEqual(["plugins", "paper-1.21.4-123.jar"]);
+  });
+
+  it("場所を後から変えられる(管理者以上。パネルのデータのフォルダ・無いフォルダは断る)", async () => {
+    const other = mkdtempSync(join(tmpdir(), "cs-local-moved-"));
+    expect(await code(servers.moveLocal(editor, id, other))).toBe(403);
+    expect(await code(servers.moveLocal(owner, id, dataDir))).toBe(400);
+    expect(await code(servers.moveLocal(owner, id, join(other, "nope")))).toBe(400);
+    expect(await servers.moveLocal(owner, id, other)).toEqual({ rootDir: other });
+    expect((await servers.localSettings(owner, id)).rootDir).toBe(other);
+    await servers.moveLocal(owner, id, root); // 戻す(あとのテストで使う)
   });
 
   it("自分用の版でなければ使えない", async () => {
@@ -136,6 +147,13 @@ describe("フォルダのサーバーのアドオンとファイル", () => {
     await files.save(owner, id, f.path, f.content.replace("Hello", "ようこそ"), f.content);
     expect(readFileSync(join(root, "server.properties"), "utf8")).toContain("motd=ようこそ");
     expect(await code(files.read(owner, id, "../etc/passwd.txt"))).toBe(400);
+  });
+
+  it("無いファイルを作れる(比較の「基準の中身で作る」)。もうあれば作らない", async () => {
+    expect(await code(files.save(owner, id, "config/new.yml", "a: 1\n", ""))).toBe(404); // create でなければ、無いファイルは保存しない
+    await files.save(owner, id, "config/new.yml", "a: 1\n", "", true);
+    expect(readFileSync(join(root, "config", "new.yml"), "utf8")).toBe("a: 1\n");
+    expect(await code(files.save(owner, id, "config/new.yml", "a: 2\n", "", true))).toBe(409);
   });
 });
 
@@ -189,9 +207,11 @@ describe("起動・停止・RCON", () => {
     await servers.power(editor, id, "start");
     for (let i = 0; i < 50 && !existsSync(join(root, "started")); i++) await new Promise((r) => setTimeout(r, 100));
     expect(existsSync(join(root, "started"))).toBe(true);
-    await files.command(editor, id, "say こんにちは");
+    expect(await files.command(editor, id, "say こんにちは")).toEqual({ reply: "ok" }); // RCON の返事を返す
+    expect(await code(servers.testRcon(editor, id))).toBe(403); // 「RCON を試す」は管理者以上
+    expect(await servers.testRcon(owner, id)).toEqual({ reply: "ok" });
     await servers.power(editor, id, "stop"); // 停止のコマンドが無ければ RCON の stop
-    expect(rconGot).toEqual(["say こんにちは", "stop"]);
+    expect(rconGot).toEqual(["say こんにちは", "list", "stop"]);
     expect((await servers.status(owner, id)).state).toBe("running");
   });
 });

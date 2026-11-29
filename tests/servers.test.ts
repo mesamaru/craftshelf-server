@@ -1,6 +1,7 @@
 // サーバーと Pterodactyl の接続の通しテスト(Pterodactyl は偽物の応答で代わりをする)
 import { beforeAll, describe, expect, it } from "vitest";
-import { pteroConnection } from "~/server/db/schema";
+import { eq } from "drizzle-orm";
+import { pteroConnection, server } from "~/server/db/schema";
 import { HttpError } from "~/server/guard";
 import type { FetchLike } from "~/server/net";
 import { forgetPteroReadsFor } from "~/server/ptero";
@@ -112,6 +113,30 @@ describe("Pterodactyl パネル", () => {
     expect(await code(svc.remoteServers(outsider, connectionId))).toBe(404);
     expect(await code(svc.addServers(outsider, connectionId, ["efgh5678"]))).toBe(404);
     expect(await code(svc.removeConnection(outsider, connectionId))).toBe(404);
+  });
+
+  it("名前を変えられる(このアプリの中だけ)。閲覧者・別のチームの人は変えられない", async () => {
+    expect(await code(svc.renameServer(viewer, serverId, "x"))).toBe(403);
+    expect(await code(svc.renameServer(outsider, serverId, "x"))).toBe(404);
+    expect(await code(svc.renameServer(owner, serverId, "   "))).toBe(400);
+    await svc.renameServer(owner, serverId, "  ロビー  ");
+    expect((await svc.listServers(owner)).find((s) => s.id === serverId)?.name).toBe("ロビー");
+  });
+
+  it("検証用サーバーの反映先を覚える(チームのほかのサーバーだけ。自分・知らない ID は捨てる)", async () => {
+    expect(await code(svc.setStageTargets(viewer, serverId, []))).toBe(403);
+    expect(await code(svc.setStageTargets(outsider, serverId, []))).toBe(404);
+    expect(await svc.setStageTargets(owner, serverId, [serverId, "nope"])).toEqual({ targets: [] });
+  });
+
+  it("問い合わせのアドレスを決められる(空なら自動)。読めないアドレスは断る", async () => {
+    expect(await code(svc.setPingAddress(viewer, serverId, "mc.example.com"))).toBe(403);
+    expect(await code(svc.setPingAddress(outsider, serverId, "mc.example.com"))).toBe(404);
+    expect(await code(svc.setPingAddress(owner, serverId, "http://x"))).toBe(400);
+    await svc.setPingAddress(owner, serverId, "mc.example.com:25570");
+    const [row] = await t.db.select({ a: server.pingAddress }).from(server).where(eq(server.id, serverId));
+    expect(row.a).toBe("mc.example.com:25570");
+    await svc.setPingAddress(owner, serverId, "");
   });
 
   it("パネルの登録を消すと、そこから追加したサーバーも外れる", async () => {

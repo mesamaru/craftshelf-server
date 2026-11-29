@@ -22,7 +22,7 @@ const PLATFORM_OF: Partial<Record<Platform, HPlatform>> = { paper: "PAPER", purp
 export const hangarPlatform = (p: Platform): HPlatform | null => PLATFORM_OF[p] ?? null;
 const ALL: HPlatform[] = ["PAPER", "VELOCITY", "WATERFALL"];
 
-type Download = { fileInfo?: { name?: string; sizeBytes?: number } | null; externalUrl?: string | null; downloadUrl?: string | null };
+type Download = { fileInfo?: { name?: string; sizeBytes?: number; sha256Hash?: string } | null; externalUrl?: string | null; downloadUrl?: string | null };
 type Version = {
   id: number; projectId: number; name: string; createdAt: string; description?: string; channel?: { name?: string; flags?: string[] };
   downloads?: Partial<Record<string, Download>>; pluginDependencies?: Partial<Record<string, { projectId?: number | null; required?: boolean }[]>>;
@@ -53,7 +53,8 @@ function fileOf(v: Version, hp: HPlatform): FileChoice | null {
   if (!url.startsWith(CDN) || !SAFE_JAR.test(name)) return null;
   const projectId = String(v.projectId);
   const deps = (v.pluginDependencies?.[hp] ?? []).filter((x) => x.required && Number.isInteger(x.projectId)).map((x) => String(x.projectId));
-  return { projectId, versionId: String(v.id), versionNumber: String(v.name ?? "").slice(0, 60), filename: jarName(name, String(v.name ?? "")), url, sha512: "",
+  return { projectId, versionId: String(v.id), versionNumber: String(v.name ?? "").slice(0, 60), filename: jarName(name, String(v.name ?? "")), url,
+    sha512: /^[0-9a-f]{64}$/i.test(String(d?.fileInfo?.sha256Hash)) ? String(d?.fileInfo?.sha256Hash) : "",
     size: Number(d?.fileInfo?.sizeBytes ?? 0), deps: [...new Set(deps)].filter((x) => x !== projectId) };
 }
 // 対応する Minecraft(Paper 向けのものだけ。プロキシの platformDependencies はプロキシの版なので使わない)
@@ -127,6 +128,20 @@ export function hangarClient(fetch: FetchLike) {
       const p = (await get(`/projects/${projectId}`)) as Project | null;
       return p && Number.isInteger(p.id) ? { id: String(p.id), title: String(p.name ?? ""), slug: pathOf(p), projectType: "plugin", iconUrl: icon(p.avatarUrl),
         mcVersions: mcClean(p.supportedPlatforms?.PAPER), updated: String(p.lastUpdated ?? "") } : null;
+    },
+
+    /** 中身の sha256 から、配布元の版を探す(Hangar はプロジェクトを返すので、新しい 100 個の版から同じ中身のものを探す。無ければ null) */
+    async byHash(sha256: string): Promise<{ projectId: string; versionId: string; versionNumber: string } | null> {
+      if (!/^[0-9a-f]{64}$/.test(sha256)) return null;
+      const p = (await get(`/versions/hash/${sha256}`)) as Project | null;
+      if (!p || !Number.isInteger(p.id)) return null;
+      for (let offset = 0; offset < 4 * PAGE; offset += PAGE) {
+        const list = await versions(String(p.id), { offset: String(offset) });
+        const v = list.find((x) => ALL.some((hp) => String(x.downloads?.[hp]?.fileInfo?.sha256Hash ?? "").toLowerCase() === sha256));
+        if (v) return { projectId: String(p.id), versionId: String(v.id), versionNumber: String(v.name ?? "").slice(0, 60) };
+        if (list.length < PAGE) break;
+      }
+      return null;
     },
 
     /** すべての版(サーバーを決めずに、新しい順・25 個まで。アイテムの版と変更内容を見るとき)。ファイルは Paper 向けを先に選ぶ */

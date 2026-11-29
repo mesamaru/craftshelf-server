@@ -251,11 +251,16 @@ await step("フォルダのサーバーを足すと、一覧と詳細のタブ�
   await page.locator(".srv-qacts").getByRole("button", { name: "起動", exact: true }).waitFor();
   await page.screenshot({ path: ".e2e/server-detail.png" });
   await page.getByText("やること", { exact: true }).waitFor();
+  await page.getByText("ワールドをまだ保存していません").waitFor(); // v02 と同じく「やること」に出す
   await page.getByRole("tab", { name: "アドオン" }).click();
   await page.waitForURL(/tab=addons/);
   await page.getByText("まだ何も入っていません。").waitFor();
   await page.getByRole("tab", { name: "ファイル" }).click();
-  await page.getByText("server.properties").waitFor();
+  await page.getByText("server.properties").first().waitFor();
+  // 近道から開ける(v02 の QUICK_FILES)
+  await page.locator('.chips[aria-label="近道"]').getByRole("button", { name: "server.properties" }).click();
+  await page.locator("textarea").first().waitFor();
+  if (!(await page.locator("textarea").first().inputValue()).includes("motd=e2e")) throw new Error("近道から server.properties が開いていません");
   await page.goBack(); // 戻るボタンで前のタブへ
   await page.waitForURL(/tab=addons/);
   await page.getByRole("tab", { name: "バックアップ" }).click(); // v02 の「保存」= ワールドのバックアップと変更の履歴
@@ -384,6 +389,52 @@ await step("サーバーの一覧を並べ替え・絞り込める", async () =>
   await page.screenshot({ path: ".e2e/servers-sort-phone.png", fullPage: true });
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw new Error("スマホで横にはみ出しています");
   await page.setViewportSize({ width: 1280, height: 720 });
+});
+
+// 検証用から本番へ: 反映した先を覚え、概要の「やること」に出す(v02 と同じ)
+await step("検証用から本番へ反映した先を覚え、「やること」に出す", async () => {
+  if (!e2eDir) return console.log("     (フォルダのサーバーは自分用の版だけ)");
+  await page.goto(base + "/servers");
+  await page.locator(".srv-side a.row", { hasText: "alpha" }).first().click();
+  await page.getByRole("tab", { name: "設定" }).click();
+  await page.getByText("検証用から本番へ反映", { exact: true }).click();
+  const sheet = page.getByRole("dialog");
+  await sheet.locator("label.row", { hasText: "Beta" }).locator("input").check();
+  await sheet.getByRole("button", { name: "選んだ 1 台へ反映" }).click();
+  await page.getByRole("button", { name: "反映", exact: true }).click(); // 確かめのダイアログ
+  await sheet.getByText("変えるものはありませんでした。").waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("tab", { name: "概要" }).click();
+  await page.getByText("検証した構成を本番へ広げる").waitFor();
+});
+
+// ファイルの比較: 基準を替える・次の違いへ移る・無いサーバーに基準の中身で作る
+await step("ファイルの比較で基準を替え、無いサーバーに作れる", async () => {
+  if (!e2eDir) return console.log("     (フォルダのサーバーは自分用の版だけ)");
+  mkdirSync(join(e2eDir, "config"), { recursive: true });
+  writeFileSync(join(e2eDir, "config", "e2e-only.yml"), "a: 1\n");
+  // ファイルの画面で開いたファイルから、比較へ移る(E2E が選ばれていて、集めるとそのファイルが開く)
+  await page.goto(base + "/servers");
+  await page.locator(".srv-side a.row", { hasText: "E2E" }).first().click();
+  await page.getByRole("tab", { name: "ファイル" }).click();
+  await page.locator(".chips[aria-label=\"近道\"]").getByRole("button", { name: "server.properties" }).click();
+  await page.getByRole("link", { name: "ほかのサーバーと比べる" }).click();
+  await page.waitForURL(/compare\/files/);
+  await page.getByRole("button", { name: "alpha", exact: true }).click();
+  await page.getByRole("button", { name: "設定ファイルを集める" }).click();
+  await page.getByRole("button", { name: "↓ 次の違い" }).click();
+  await page.locator(".diff-table tr.cur").waitFor();
+  await page.getByRole("button", { name: "列幅を調整" }).first().press("ArrowRight");
+  await page.getByRole("button", { name: "基準にする" }).click();
+  await page.locator(".diff-table th").first().filter({ hasText: "alpha" }).waitFor(); // alpha が左(基準)に
+  await page.getByRole("button", { name: "‹ ファイルの一覧" }).click();
+  const leaf = page.locator(".tree-name", { hasText: "e2e-only.yml" });
+  if (!(await leaf.count())) await page.locator(".tree-name", { hasText: "config" }).first().click(); // 木の表示ならフォルダを開く
+  await leaf.click();
+  // 基準は E2E(最初に選んだもの)。alpha には無いので作る
+  await page.getByRole("button", { name: "基準の中身で作る" }).click();
+  await page.getByText(/に config\/e2e-only.yml を作りました/).waitFor();
+  await page.screenshot({ path: ".e2e/compare-files.png", fullPage: true });
 });
 
 // ライブラリはアドオンの管理(v02 と同じ形)。どのサーバーに入っているかは出さない
@@ -625,6 +676,13 @@ await step("Ctrl K に、いまのメニュー・設定の名前の行き先が�
   await page.keyboard.press("Enter");
   await page.getByRole("dialog", { name: "お知らせ" }).waitFor();
   await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: "お知らせ" }).waitFor({ state: "detached" });
+  // 操作: 「URL から追加」で、追加のシートが URL の足し方で開く(v02 のパレットの操作)
+  await page.keyboard.press("Control+k");
+  await page.locator(".palette-input").fill("URL から");
+  await page.keyboard.press("Enter");
+  await page.getByRole("textbox", { name: "配布元のページの URL" }).waitFor();
+  await page.keyboard.press("Escape");
 });
 
 await step("起動・停止の設定が無いフォルダのサーバーで「起動」を押すと、設定を開くリンクが出る。スマホでは選んだタブが見える", async () => {
@@ -668,6 +726,21 @@ await step("英語の辞書は英語のときだけ読み込む(日本語では�
   page.off("request", onRequest);
   await page.goto(base + "/home");
   await page.getByRole("heading", { name: "最近の処理" }).waitFor();
+});
+
+await step("保存先を足して、あとから設定を直せる", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cs-e2e-store-"));
+  await page.goto(base + "/storage");
+  await page.getByRole("button", { name: "＋ 保存先を足す" }).click();
+  await page.getByPlaceholder("名前(例 家の NAS)").fill("E2E の保存先");
+  await page.getByLabel("フォルダの場所").fill(dir);
+  await page.getByRole("button", { name: "書き込めるか確かめて足す" }).click();
+  await page.locator(".st-row", { hasText: "E2E の保存先" }).click();
+  await page.getByRole("button", { name: "設定を直す" }).click();
+  await page.getByPlaceholder("名前(例 家の NAS)").fill("E2E の保存先2");
+  await page.getByRole("button", { name: "書き込めるか確かめて保存" }).click();
+  await page.locator(".st-row", { hasText: "E2E の保存先2" }).waitFor();
+  await page.screenshot({ path: ".e2e/storage-edit.png", fullPage: true });
 });
 
 await step("ログアウトはアカウントの設定にあり、押すとログイン画面に戻る", async () => {

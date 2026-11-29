@@ -18,6 +18,10 @@ export const renameSet = createServerFn({ method: "POST" })
   .validator(z.object({ id: sid, name }))
   .handler(async ({ data }) => (await svc()).rename(headers(), data.id, data.name));
 
+export const describeSet = createServerFn({ method: "POST" })
+  .validator(z.object({ id: sid, description: z.string().max(2000) }))
+  .handler(async ({ data }) => (await svc()).describe(headers(), data.id, data.description));
+
 export const removeSet = createServerFn({ method: "POST" })
   .validator(z.object({ id: sid }))
   .handler(async ({ data }) => (await svc()).remove(headers(), data.id));
@@ -51,6 +55,10 @@ export const syncServerSet = createServerFn({ method: "POST" })
 export const copyServer = createServerFn({ method: "POST" })
   .validator(z.object({ from: sid, to: z.array(sid).min(1).max(50), mode: z.enum(["update", "add", "mirror"]) }))
   .handler(async ({ data }) => (await svc()).copy(headers(), data.from, data.to, data.mode));
+
+export const setBackupConfig = createServerFn({ method: "POST" })
+  .validator(z.object({ serverId: z.string().min(1).max(64), on: z.boolean() }))
+  .handler(async ({ data }) => (await svc()).setBackupConfig(headers(), data.serverId, data.on));
 
 export const setAutoUpdate = createServerFn({ method: "POST" })
   .validator(z.object({ serverId: sid, on: z.boolean() }))
