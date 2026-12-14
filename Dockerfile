@@ -2,14 +2,14 @@
 # CPU に依らない(パネルの版の切り替え・Docker なしの配布でも、同じ一式をどの CPU でも使っている)ので、arm64 のイメージでも
 # npm ci・npm run build をエミュレーション(QEMU)で動かさない(前に arm64 のビルドが「rendering chunks」で長く止まったため)。
 # 実行用の段階は npm を動かさず、出来たものを写すだけ
-FROM --platform=$BUILDPLATFORM node:24-alpine AS build
+FROM --platform=$BUILDPLATFORM node:26-alpine AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:24-alpine
+FROM node:26-alpine
 WORKDIR /app
 # 既定は自分用の版(CRAFTSHELF_MODE=self)。データは /data/v03 に置く(v02 のデータと同じ /data を使える)。
 # v02 と同じくコンテナの中は 8080 番。v02 の /data は root の持ち物なので、自分用の版は root のまま動かす
